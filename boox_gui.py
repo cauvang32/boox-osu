@@ -332,19 +332,27 @@ def detect_monitors():
     return mons, (min_x, min_y, desk_w, desk_h)
 
 
-def detect_emr_device(adb_target="AUTO"):
-    cmd = ["adb"]
-    if adb_target and adb_target != "AUTO":
-        cmd.extend(["-s", adb_target])
-    cmd.extend(["shell", "getevent", "-pl"])
-    try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=2, **_subproc_kwargs())
-    except Exception:
-        return "/dev/input/event2", "default /dev/input/event2"
+def default_boox_info():
+    return {
+        "dev": "/dev/input/event2",
+        "name": "default /dev/input/event2",
+        "raw_max_x": 20966,
+        "raw_max_y": 15725,
+        "raw_max_p": 4095,
+        "raw_x_mm": BOOX_LONG_MM,
+        "raw_y_mm": BOOX_SHORT_MM,
+        "long_mm": BOOX_LONG_MM,
+        "short_mm": BOOX_SHORT_MM,
+        "long_px": 1872,
+        "short_px": 1404,
+    }
 
+
+def parse_getevent_emr(getevent_text, wm_size_text=""):
+    info = default_boox_info()
     blocks = []
     cur = None
-    for line in out.splitlines():
+    for line in getevent_text.splitlines():
         dm = re.match(r"^\s*add device\s+\d+:\s+(\S+)", line)
         if dm:
             cur = {"dev": dm.group(1), "name": "", "body": []}
@@ -355,15 +363,74 @@ def detect_emr_device(adb_target="AUTO"):
                 cur["name"] = nm.group(1)
             cur["body"].append(line)
 
+    chosen = None
     name_re = re.compile(r"wacom|digitizer|onyx_emp|emr|stylus", re.IGNORECASE)
     for b in blocks:
         if name_re.search(b["name"]):
-            return b["dev"], b["name"] or b["dev"]
-    for b in blocks:
-        txt = "\n".join(b["body"])
-        if "ABS_PRESSURE" in txt and ("BTN_STYLUS" in txt or "BTN_TOOL_BRUSH" in txt or "BTN_TOOL_PEN" in txt):
-            return b["dev"], b["name"] or b["dev"]
-    return "/dev/input/event2", "default /dev/input/event2"
+            chosen = b
+            break
+    if chosen is None:
+        for b in blocks:
+            txt = "\n".join(b["body"])
+            if "ABS_PRESSURE" in txt and ("BTN_STYLUS" in txt or "BTN_TOOL_BRUSH" in txt or "BTN_TOOL_PEN" in txt):
+                chosen = b
+                break
+
+    if chosen is not None:
+        info["dev"] = chosen["dev"]
+        info["name"] = chosen["name"] or chosen["dev"]
+        txt = "\n".join(chosen["body"])
+        mx_m = re.search(r"ABS_X\s*:[^\n]*?\bmax\s+(\d+)(?:[^\n]*?\bresolution\s+(\d+))?", txt)
+        my_m = re.search(r"ABS_Y\s*:[^\n]*?\bmax\s+(\d+)(?:[^\n]*?\bresolution\s+(\d+))?", txt)
+        mp_m = re.search(r"ABS_PRESSURE\s*:[^\n]*?\bmax\s+(\d+)", txt)
+        if mx_m:
+            val = int(mx_m.group(1))
+            if val >= 1000:
+                info["raw_max_x"] = val
+        if my_m:
+            val = int(my_m.group(1))
+            if val >= 1000:
+                info["raw_max_y"] = val
+        if mp_m:
+            val = int(mp_m.group(1))
+            if val >= 100:
+                info["raw_max_p"] = val
+        res_x = int(mx_m.group(2)) if (mx_m and mx_m.group(2)) else 0
+        res_y = int(my_m.group(2)) if (my_m and my_m.group(2)) else 0
+        units_per_mm = float(res_x if res_x >= 20 else (res_y if res_y >= 20 else 100))
+        info["raw_x_mm"] = round(info["raw_max_x"] / units_per_mm, 2)
+        info["raw_y_mm"] = round(info["raw_max_y"] / units_per_mm, 2)
+        info["long_mm"] = max(info["raw_x_mm"], info["raw_y_mm"])
+        info["short_mm"] = min(info["raw_x_mm"], info["raw_y_mm"])
+
+    wm_m = re.search(r"(?:Physical|Override)\s+size:\s*(\d+)x(\d+)", wm_size_text or "")
+    if wm_m:
+        w, h = int(wm_m.group(1)), int(wm_m.group(2))
+        if w > 0 and h > 0:
+            info["long_px"] = max(w, h)
+            info["short_px"] = min(w, h)
+    return info
+
+
+def detect_emr_info(adb_target="AUTO"):
+    base = ["adb"]
+    if adb_target and adb_target != "AUTO":
+        base.extend(["-s", adb_target])
+    try:
+        out = subprocess.check_output(base + ["shell", "getevent", "-pl"], text=True, stderr=subprocess.DEVNULL, timeout=2, **_subproc_kwargs())
+    except Exception:
+        return default_boox_info()
+    wm_out = ""
+    try:
+        wm_out = subprocess.check_output(base + ["shell", "wm", "size"], text=True, stderr=subprocess.DEVNULL, timeout=1.5, **_subproc_kwargs())
+    except Exception:
+        pass
+    return parse_getevent_emr(out, wm_out)
+
+
+def detect_emr_device(adb_target="AUTO"):
+    info = detect_emr_info(adb_target)
+    return info["dev"], info["name"]
 
 
 class BooxStudioV4:
@@ -395,7 +462,8 @@ class BooxStudioV4:
         self._last_heat_max = 1
         self._last_meter = None
         self._meter_items = {}
-        self._detected_emr = ("/dev/input/event2", "default /dev/input/event2")
+        self.boox_info = default_boox_info()
+        self._detected_emr = (self.boox_info["dev"], self.boox_info["name"])
 
         # Heatmap & Telemetry buffers
         self.heat_cells = {}
@@ -419,6 +487,7 @@ class BooxStudioV4:
         self.redraw_boox_canvas()
         self.redraw_monitor_canvas()
         self.redraw_jitter_graph()
+        self._update_area_spin_limits()
         self.check_diagnostics()
 
         boox_overlay.set_action_callback(lambda act: self.msg_q.put(("ACTION", act)))
@@ -475,6 +544,10 @@ class BooxStudioV4:
             "mouse_sens": round(self.var_msens.get(), 2),
             "adb_target": self.var_adb_target.get().strip() or "AUTO",
             "theme": self.var_theme.get(),
+            "boox_long_mm": self.boox_info["long_mm"],
+            "boox_short_mm": self.boox_info["short_mm"],
+            "boox_long_px": self.boox_info["long_px"],
+            "boox_short_px": self.boox_info["short_px"],
         }
 
     def _sync_overlay_snapshot(self, notify=True):
@@ -486,6 +559,10 @@ class BooxStudioV4:
             "off_y": round(self.var_y.get(), 1),
             "mode": self.mode_map[self.var_mode.get()],
             "profile": self.var_profile.get(),
+            "boox_long_mm": self.boox_info["long_mm"],
+            "boox_short_mm": self.boox_info["short_mm"],
+            "boox_long_px": self.boox_info["long_px"],
+            "boox_short_px": self.boox_info["short_px"],
         }
         with self._state_lock:
             changed = (snap != self._overlay_snapshot)
@@ -694,10 +771,10 @@ class BooxStudioV4:
 
         ag = ttk.Frame(f_mm, style="Card.TFrame")
         ag.pack(fill="x")
-        self._add_spin(ag, 0, 0, "Rộng W (mm):", self.var_w, 20, 209, 1, self.on_width_changed)
-        self._add_spin(ag, 0, 1, "Cao H (mm):", self.var_h, 15, 157, 1, self.on_area_changed)
-        self._add_spin(ag, 1, 0, "Cách trái X:", self.var_x, 0, 190, 1, self.on_area_changed)
-        self._add_spin(ag, 1, 1, "Cách trên Y:", self.var_y, 0, 190, 1, self.on_area_changed)
+        self.sp_w = self._add_spin(ag, 0, 0, "Rộng W (mm):", self.var_w, 20, 300, 1, self.on_width_changed)
+        self.sp_h = self._add_spin(ag, 0, 1, "Cao H (mm):", self.var_h, 15, 300, 1, self.on_area_changed)
+        self.sp_x = self._add_spin(ag, 1, 0, "Cách trái X:", self.var_x, 0, 280, 1, self.on_area_changed)
+        self.sp_y = self._add_spin(ag, 1, 1, "Cách trên Y:", self.var_y, 0, 280, 1, self.on_area_changed)
 
         self.var_lock_ratio = tk.BooleanVar(value=self.cfg["lock_ratio"])
         ttk.Checkbutton(f_mm, text="Khóa tỷ lệ khung hình theo màn hình mục tiêu (Tránh méo tròn)",
@@ -1058,7 +1135,17 @@ class BooxStudioV4:
     # ==================== BOOX CANVAS, HEATMAP & METERS ====================
     def boox_dims(self):
         rot = self.rot_map[self.var_rot.get()]
-        return (BOOX_SHORT_MM, BOOX_LONG_MM) if rot in (90, 270) else (BOOX_LONG_MM, BOOX_SHORT_MM)
+        rx = self.boox_info["raw_x_mm"]
+        ry = self.boox_info["raw_y_mm"]
+        return (ry, rx) if rot in (90, 270) else (rx, ry)
+
+    def _update_area_spin_limits(self):
+        bw, bh = self.boox_dims()
+        if hasattr(self, "sp_w"):
+            self.sp_w.config(to=round(bw, 1))
+            self.sp_h.config(to=round(bh, 1))
+            self.sp_x.config(to=round(max(0.0, bw - 10.0), 1))
+            self.sp_y.config(to=round(max(0.0, bh - 10.0), 1))
 
     def flip_handedness(self):
         cur = self.rot_map[self.var_rot.get()]
@@ -1069,6 +1156,7 @@ class BooxStudioV4:
 
     def on_rot_changed(self):
         self.clear_heatmap()
+        self._update_area_spin_limits()
         self.clamp_area()
         self.redraw_boox_canvas()
         self.push_live_config()
@@ -1526,9 +1614,16 @@ class BooxStudioV4:
                 devs = [l.split()[0] for l in adb_out.splitlines()[1:] if "\tdevice" in l]
                 lines.append(f"[{'OK' if devs else 'CẢNH BÁO'}] Thiết bị ADB ({len(devs)}): {', '.join(devs) if devs else 'Chưa thấy máy'}")
                 if devs:
-                    dev_path, dev_name = detect_emr_device(target)
-                    self._detected_emr = (dev_path, dev_name)
-                    lines.append(f"[OK] EMR Node: {dev_path} ({dev_name})")
+                    info = detect_emr_info(target)
+                    self.boox_info = info
+                    self._detected_emr = (info["dev"], info["name"])
+                    self._update_area_spin_limits()
+                    self.redraw_boox_canvas()
+                    self._sync_overlay_snapshot()
+                    lines.append(
+                        f"[OK] EMR Node: {info['dev']} ({info['name']} · "
+                        f"{info['long_mm']:.1f}×{info['short_mm']:.1f} mm · {info['raw_max_p']} lvl)"
+                    )
             except Exception as e:
                 lines.append(f"[LỖI] ADB: {e}")
         for m in self.monitors:
@@ -1663,9 +1758,17 @@ class BooxStudioV4:
         boox_overlay.ensure_server()
         self.running_mode = self.mode_map[self.var_mode.get()]
         self.running_target = self.var_adb_target.get().strip() or "AUTO"
-        dev_path, dev_name = detect_emr_device(self.running_target)
-        self._detected_emr = (dev_path, dev_name)
-        cmd = [ENGINE_PATH] + self.build_cfg_args(include_head_tail=True) + [dev_path]
+        info = detect_emr_info(self.running_target)
+        self.boox_info = info
+        self._detected_emr = (info["dev"], info["name"])
+        self._update_area_spin_limits()
+        dev_path = info["dev"]
+        cmd = [ENGINE_PATH] + self.build_cfg_args(include_head_tail=True) + [
+            dev_path,
+            str(info["raw_max_x"]),
+            str(info["raw_max_y"]),
+            str(info["raw_max_p"]),
+        ]
         try:
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

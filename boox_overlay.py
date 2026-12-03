@@ -70,9 +70,18 @@ def read_active_state():
             "off_y": float(act.get("off_y", 22.0)),
             "mode": int(act.get("mode", 0)),
             "profile": "Boox Studio",
+            "boox_long_mm": float(act.get("boox_long_mm", BOOX_LONG_MM)),
+            "boox_short_mm": float(act.get("boox_short_mm", BOOX_SHORT_MM)),
+            "boox_long_px": int(act.get("boox_long_px", BOOX_LONG_PX)),
+            "boox_short_px": int(act.get("boox_short_px", BOOX_SHORT_PX)),
         }
     except Exception:
-        return {"rot": 90, "area_w": 96.0, "area_h": 54.0, "off_x": 30.6, "off_y": 22.0, "mode": 0, "profile": "osu!"}
+        return {
+            "rot": 90, "area_w": 96.0, "area_h": 54.0, "off_x": 30.6, "off_y": 22.0,
+            "mode": 0, "profile": "osu!",
+            "boox_long_mm": BOOX_LONG_MM, "boox_short_mm": BOOX_SHORT_MM,
+            "boox_long_px": BOOX_LONG_PX, "boox_short_px": BOOX_SHORT_PX,
+        }
 
 
 def notify_state_changed(state_dict=None):
@@ -100,8 +109,12 @@ def generate_boox_png(cfg, out_path=None):
         out_path = os.path.join(tempfile.gettempdir(), "boox_area.png")
     rot = int(cfg.get("rot", 90))
     portrait = rot in (90, 270)
-    W, H = (BOOX_SHORT_PX, BOOX_LONG_PX) if portrait else (BOOX_LONG_PX, BOOX_SHORT_PX)
-    bw, bh = (BOOX_SHORT_MM, BOOX_LONG_MM) if portrait else (BOOX_LONG_MM, BOOX_SHORT_MM)
+    lpx = int(cfg.get("boox_long_px", BOOX_LONG_PX))
+    spx = int(cfg.get("boox_short_px", BOOX_SHORT_PX))
+    lmm = float(cfg.get("boox_long_mm", BOOX_LONG_MM))
+    smm = float(cfg.get("boox_short_mm", BOOX_SHORT_MM))
+    W, H = (spx, lpx) if portrait else (lpx, spx)
+    bw, bh = (smm, lmm) if portrait else (lmm, smm)
 
     buf = bytearray(b"\xff" * (W * H))
 
@@ -328,8 +341,10 @@ function buildDeck(mode, profile) {
 
 function draw(s) {
   const portrait = (s.rot === 90 || s.rot === 270);
-  const bw = portrait ? 157.25 : 209.66;
-  const bh = portrait ? 209.66 : 157.25;
+  const lmm = s.boox_long_mm || 209.66;
+  const smm = s.boox_short_mm || 157.25;
+  const bw = portrait ? smm : lmm;
+  const bh = portrait ? lmm : smm;
   const x = s.off_x, y = s.off_y, w = s.area_w, h = s.area_h;
   const cx = x + w / 2, cy = y + h / 2, cl = 6;
   const sv = document.getElementById("sv");

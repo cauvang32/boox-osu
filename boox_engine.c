@@ -88,6 +88,8 @@ typedef struct {
     int tip_thresh;
     double mouse_sens;
     int flip_x, flip_y;
+    double raw_max_x, raw_max_y;
+    int raw_max_p;
 } Config;
 
 typedef struct {
@@ -124,18 +126,21 @@ static void clamp_config(Config *c) {
     if (c->p_gamma < 0.2) c->p_gamma = 0.2;
     if (c->out_hz < 0) c->out_hz = 0;
     if (c->out_hz > 1000) c->out_hz = 1000;
+    if (c->raw_max_x < 1000.0) c->raw_max_x = RAW_MAX_X;
+    if (c->raw_max_y < 1000.0) c->raw_max_y = RAW_MAX_Y;
+    if (c->raw_max_p < 100) c->raw_max_p = 4095;
 }
 
-static void raw_to_mm(int rot, int raw_x, int raw_y, double *mx, double *my) {
-    if (rot == 90) {
-        *mx = (RAW_MAX_Y - raw_y) / UNITS_PER_MM;
+static void raw_to_mm(const Config *c, int raw_x, int raw_y, double *mx, double *my) {
+    if (c->rot == 90) {
+        *mx = (c->raw_max_y - raw_y) / UNITS_PER_MM;
         *my = raw_x / UNITS_PER_MM;
-    } else if (rot == 270) {
+    } else if (c->rot == 270) {
         *mx = raw_y / UNITS_PER_MM;
-        *my = (RAW_MAX_X - raw_x) / UNITS_PER_MM;
-    } else if (rot == 180) {
-        *mx = (RAW_MAX_X - raw_x) / UNITS_PER_MM;
-        *my = (RAW_MAX_Y - raw_y) / UNITS_PER_MM;
+        *my = (c->raw_max_x - raw_x) / UNITS_PER_MM;
+    } else if (c->rot == 180) {
+        *mx = (c->raw_max_x - raw_x) / UNITS_PER_MM;
+        *my = (c->raw_max_y - raw_y) / UNITS_PER_MM;
     } else {
         *mx = raw_x / UNITS_PER_MM;
         *my = raw_y / UNITS_PER_MM;
@@ -207,31 +212,42 @@ static int run_self_test(void) {
         .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0
     };
     clamp_config(&c);
-    if (c.area_w < 10.0 || c.area_h < 10.0 || c.mon_w < 0.001 || c.p_gamma < 0.2 || c.out_hz > 1000) {
+    if (c.area_w < 10.0 || c.area_h < 10.0 || c.mon_w < 0.001 || c.p_gamma < 0.2 || c.out_hz > 1000 ||
+        c.raw_max_x < 1000.0 || c.raw_max_y < 1000.0 || c.raw_max_p < 100) {
         fprintf(stderr, "clamp_config failed\n");
         return 1;
     }
 
     double mx = 0.0, my = 0.0;
-    raw_to_mm(0, 1000, 2000, &mx, &my);
+    Config rc = { .rot = 0, .raw_max_x = RAW_MAX_X, .raw_max_y = RAW_MAX_Y, .raw_max_p = 4095 };
+    raw_to_mm(&rc, 1000, 2000, &mx, &my);
     if (fabs(mx - 10.0) > 1e-6 || fabs(my - 20.0) > 1e-6) {
         fprintf(stderr, "raw_to_mm rot=0 failed\n");
         return 2;
     }
-    raw_to_mm(90, 1000, 0, &mx, &my);
+    rc.rot = 90;
+    raw_to_mm(&rc, 1000, 0, &mx, &my);
     if (fabs(mx - (RAW_MAX_Y / 100.0)) > 1e-6 || fabs(my - 10.0) > 1e-6) {
         fprintf(stderr, "raw_to_mm rot=90 failed\n");
         return 3;
     }
-    raw_to_mm(180, 0, 0, &mx, &my);
+    rc.rot = 180;
+    raw_to_mm(&rc, 0, 0, &mx, &my);
     if (fabs(mx - (RAW_MAX_X / 100.0)) > 1e-6 || fabs(my - (RAW_MAX_Y / 100.0)) > 1e-6) {
         fprintf(stderr, "raw_to_mm rot=180 failed\n");
         return 4;
     }
-    raw_to_mm(270, 0, 500, &mx, &my);
+    rc.rot = 270;
+    raw_to_mm(&rc, 0, 500, &mx, &my);
     if (fabs(mx - 5.0) > 1e-6 || fabs(my - (RAW_MAX_X / 100.0)) > 1e-6) {
         fprintf(stderr, "raw_to_mm rot=270 failed\n");
         return 5;
+    }
+    Config rc13 = { .rot = 90, .raw_max_x = 27034.0, .raw_max_y = 20275.0, .raw_max_p = 4095 };
+    raw_to_mm(&rc13, 1000, 0, &mx, &my);
+    if (fabs(mx - 202.75) > 1e-6 || fabs(my - 10.0) > 1e-6) {
+        fprintf(stderr, "raw_to_mm 13.3in rot=90 failed\n");
+        return 12;
     }
 
     Config mc = {
@@ -269,7 +285,7 @@ static int run_self_test(void) {
 
     uint8_t wrep[10];
     wacom_ctl672_build_report(wrep, 100.0, 50.0, 1, 1, 4095, 0,
-                              1, 0, 0, 0, 0, 1.0, 0, 0, 0);
+                              1, 0, 0, 0, 0, 1.0, 0, 0, 0, 4095);
     int wx = (int)wrep[2] | ((int)wrep[3] << 8);
     int wy = (int)wrep[4] | ((int)wrep[5] << 8);
     int wp = (int)wrep[6] | ((int)wrep[7] << 8);
@@ -280,7 +296,7 @@ static int run_self_test(void) {
     }
 
     wacom_ctl672_build_report(wrep, 100.0, 50.0, 0, 0, 0, 0,
-                              0, 0, 0, 0, 0, 1.0, 0, 0, 0);
+                              0, 0, 0, 0, 0, 1.0, 0, 0, 0, 4095);
     if (wrep[0] != 0x02 || wrep[1] != 0x00 || wrep[2] != 0 || wrep[6] != 0) {
         fprintf(stderr, "wacom_ctl672_build_report lift-off failed\n");
         return 11;
@@ -426,7 +442,7 @@ static void send_output_win(const Config *c, OutState *st, UsbipWacomServer *usb
             wacom_ctl672_build_report(rep, mx, my, 1, touch, pressure, dist,
                                       stylus_btn1, stylus_btn2, rubber_btn,
                                       c->no_click, c->btn1_act, c->p_gamma, c->tip_thresh,
-                                      c->flip_x, c->flip_y);
+                                      c->flip_x, c->flip_y, c->raw_max_p);
             usbip_wacom_push_report(usbip_srv, rep);
             st->tool_sent = 1;
             (*out_cnt)++;
@@ -489,7 +505,8 @@ static void send_output_win(const Config *c, OutState *st, UsbipWacomServer *usb
 
         int adj_p = 0;
         if (eff_touch && pressure > 0) {
-            double pn = clampd((double)(pressure - c->tip_thresh) / fmax(1.0, 4095.0 - c->tip_thresh), 0.0, 1.0);
+            double pmax = (double)(c->raw_max_p > 0 ? c->raw_max_p : 4095);
+            double pn = clampd((double)(pressure - c->tip_thresh) / fmax(1.0, pmax - c->tip_thresh), 0.0, 1.0);
             adj_p = (int)(pow(pn, c->p_gamma) * 1024.0 + 0.5);
         }
 
@@ -563,7 +580,7 @@ static void release_pen_win(const Config *c, OutState *st, UsbipWacomServer *usb
             uint8_t rep[10];
             wacom_ctl672_build_report(rep, 0.0, 0.0, 0, 0, 0, 0,
                                       0, 0, 0, c->no_click, c->btn1_act,
-                                      c->p_gamma, c->tip_thresh, c->flip_x, c->flip_y);
+                                      c->p_gamma, c->tip_thresh, c->flip_x, c->flip_y, c->raw_max_p);
             usbip_wacom_push_report(usbip_srv, rep);
             st->tool_sent = 0;
         }
@@ -729,7 +746,7 @@ static DWORD WINAPI adb_reader_thread(LPVOID param) {
                 }
 
                 double mx = 0.0, my = 0.0;
-                raw_to_mm(ws->cfg.rot, ws->raw_x, ws->raw_y, &mx, &my);
+                raw_to_mm(&ws->cfg, ws->raw_x, ws->raw_y, &mx, &my);
                 apply_filter(&ws->cfg, mx, my, hw_dt, ws->pen_active,
                              &ws->filt_x, &ws->filt_y, &ws->disp_x, &ws->disp_y,
                              &ws->edx, &ws->edy, &ws->st.has_prev_rel);
@@ -846,7 +863,8 @@ int main(int argc, char **argv) {
         .mon_x0 = 0.0, .mon_y0 = 0.0, .mon_w = 1.0, .mon_h = 1.0,
         .no_click = 1, .filter_type = 0, .filter_p1 = 0.15, .filter_p2 = 0.90,
         .out_hz = 0, .btn1_act = 0, .p_gamma = 1.0, .tip_thresh = 0,
-        .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0
+        .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0,
+        .raw_max_x = RAW_MAX_X, .raw_max_y = RAW_MAX_Y, .raw_max_p = 4095
     };
     ws.raw_x = -1; ws.raw_y = -1; ws.prev_rx = -1; ws.prev_ry = -1;
     ws.st.last_ox = -1; ws.st.last_oy = -1; ws.st.last_p = -1;
@@ -879,6 +897,9 @@ int main(int argc, char **argv) {
         ws.cfg.mouse_sens  = atof(argv[19]);
         ws.cfg.flip_x      = atoi(argv[20]);
         ws.cfg.flip_y      = atoi(argv[21]);
+        if (argc >= 25 && argv[24][0] != '\0') ws.cfg.raw_max_x = atof(argv[24]);
+        if (argc >= 26 && argv[25][0] != '\0') ws.cfg.raw_max_y = atof(argv[25]);
+        if (argc >= 27 && argv[26][0] != '\0') ws.cfg.raw_max_p = atoi(argv[26]);
         clamp_config(&ws.cfg);
     }
     if (argc >= 23 && argv[22][0] != '\0') {
@@ -1404,7 +1425,7 @@ static void send_output(int ufd, int uhid_fd, const Config *c, OutState *st,
             wacom_ctl672_build_report(rep, mx, my, 1, touch, pressure, dist,
                                       stylus_btn1, stylus_btn2, rubber_btn,
                                       c->no_click, c->btn1_act, c->p_gamma, c->tip_thresh,
-                                      c->flip_x, c->flip_y);
+                                      c->flip_x, c->flip_y, c->raw_max_p);
             send_uhid_report(uhid_fd, rep);
             st->tool_sent = 1;
             (*out_cnt)++;
@@ -1460,7 +1481,8 @@ static void send_output(int ufd, int uhid_fd, const Config *c, OutState *st,
 
         int adj_p = 0;
         if (eff_touch && pressure > 0) {
-            double pn = clampd((double)(pressure - c->tip_thresh) / fmax(1.0, 4095.0 - c->tip_thresh), 0.0, 1.0);
+            double pmax = (double)(c->raw_max_p > 0 ? c->raw_max_p : 4095);
+            double pn = clampd((double)(pressure - c->tip_thresh) / fmax(1.0, pmax - c->tip_thresh), 0.0, 1.0);
             adj_p = (int)(pow(pn, c->p_gamma) * 4095.0 + 0.5);
         }
 
@@ -1510,7 +1532,7 @@ static void release_pen(int ufd, int uhid_fd, const Config *c, OutState *st) {
             uint8_t rep[10];
             wacom_ctl672_build_report(rep, 0.0, 0.0, 0, 0, 0, 0,
                                       0, 0, 0, c->no_click, c->btn1_act,
-                                      c->p_gamma, c->tip_thresh, c->flip_x, c->flip_y);
+                                      c->p_gamma, c->tip_thresh, c->flip_x, c->flip_y, c->raw_max_p);
             send_uhid_report(uhid_fd, rep);
             st->tool_sent = 0;
         }
@@ -1557,7 +1579,8 @@ int main(int argc, char **argv) {
         .mon_x0 = 0.0, .mon_y0 = 0.0, .mon_w = 1.0, .mon_h = 1.0,
         .no_click = 1, .filter_type = 0, .filter_p1 = 0.15, .filter_p2 = 0.90,
         .out_hz = 0, .btn1_act = 0, .p_gamma = 1.0, .tip_thresh = 0,
-        .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0
+        .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0,
+        .raw_max_x = RAW_MAX_X, .raw_max_y = RAW_MAX_Y, .raw_max_p = 4095
     };
     char adb_target[128] = "AUTO";
     char event_dev[128] = "/dev/input/event2";
@@ -1584,6 +1607,9 @@ int main(int argc, char **argv) {
         cfg.mouse_sens  = atof(argv[19]);
         cfg.flip_x      = atoi(argv[20]);
         cfg.flip_y      = atoi(argv[21]);
+        if (argc >= 25 && argv[24][0] != '\0') cfg.raw_max_x = atof(argv[24]);
+        if (argc >= 26 && argv[25][0] != '\0') cfg.raw_max_y = atof(argv[25]);
+        if (argc >= 27 && argv[26][0] != '\0') cfg.raw_max_p = atoi(argv[26]);
         clamp_config(&cfg);
     }
     if (argc >= 23 && argv[22][0] != '\0') {
@@ -1843,7 +1869,7 @@ int main(int argc, char **argv) {
                             }
 
                             double mx = 0.0, my = 0.0;
-                            raw_to_mm(cfg.rot, raw_x, raw_y, &mx, &my);
+                            raw_to_mm(&cfg, raw_x, raw_y, &mx, &my);
                             apply_filter(&cfg, mx, my, hw_dt, pen_active,
                                          &filt_x, &filt_y, &disp_x, &disp_y,
                                          &edx, &edy, &st.has_prev_rel);

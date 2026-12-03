@@ -65,7 +65,7 @@ static inline void wacom_ctl672_build_report(
     int touch, int pressure, int dist,
     int stylus_btn1, int stylus_btn2, int rubber_btn,
     int no_click, int btn1_act, double p_gamma, int tip_thresh,
-    int flip_x, int flip_y)
+    int flip_x, int flip_y, int raw_max_p)
 {
     memset(out, 0, 10);
     out[0] = 0x02;
@@ -81,7 +81,8 @@ static inline void wacom_ctl672_build_report(
     int eff_touch = (!no_click && touch && (pressure >= tip_thresh || tip_thresh <= 0)) ? 1 : 0;
     int adj_p = 0;
     if (eff_touch && pressure > 0) {
-        double pn = wacom_clampd((double)(pressure - tip_thresh) / fmax(1.0, 4095.0 - tip_thresh), 0.0, 1.0);
+        double pmax = (double)(raw_max_p > 0 ? raw_max_p : 4095);
+        double pn = wacom_clampd((double)(pressure - tip_thresh) / fmax(1.0, pmax - tip_thresh), 0.0, 1.0);
         adj_p = (int)(pow(pn, p_gamma) * (double)CTL672_MAX_P + 0.5);
         if (adj_p < 0) adj_p = 0;
         if (adj_p > CTL672_MAX_P) adj_p = CTL672_MAX_P;
@@ -483,7 +484,7 @@ static void usbip_serve_imported(UsbipWacomServer *s, wacom_sock_t cfd) {
                 if (s->test_mode) {
                     uint8_t rep[10];
                     wacom_ctl672_build_report(rep, 100.0, 50.0, 1, 1, 2048, 0,
-                                              0, 0, 0, 0, 0, 1.0, 0, 0, 0);
+                                              0, 0, 0, 0, 0, 1.0, 0, 0, 0, 4095);
                     int32_t send_len = (buf_len > 0 && buf_len < 10) ? buf_len : 10;
                     usbip_lock(s);
                     int r = send_usbip_ret_submit(cfd, seqnum, 0, rep, send_len);

@@ -73,6 +73,36 @@ class BooxCrossPlatformTests(unittest.TestCase):
             self.assertEqual((lw, lh), (1872, 1404))
             self.assertTrue(os.path.exists(out_l))
 
+            # Dynamic 13.3" Boox PNG dimensions
+            p13_path = os.path.join(td, "maxlumi.png")
+            _, w13, h13 = boox_overlay.generate_boox_png(
+                {
+                    "rot": 0, "off_x": 10.0, "off_y": 10.0, "area_w": 96.0, "area_h": 54.0,
+                    "boox_long_mm": 270.34, "boox_short_mm": 202.75,
+                    "boox_long_px": 2200, "boox_short_px": 1650,
+                },
+                out_path=p13_path,
+            )
+            self.assertEqual((w13, h13), (2200, 1650))
+
+    def test_parse_getevent_emr_models(self):
+        sample_13 = """
+add device 1: /dev/input/event4
+  name:     "wacom_i2c"
+  events:
+    KEY (0001): BTN_TOOL_PEN BTN_TOUCH BTN_STYLUS
+    ABS (0003): ABS_X        : value 0, min 0, max 27034, fuzz 0, flat 0, resolution 100
+                ABS_Y        : value 0, min 0, max 20275, fuzz 0, flat 0, resolution 100
+                ABS_PRESSURE : value 0, min 0, max 4095, fuzz 0, flat 0, resolution 0
+"""
+        info = boox_gui.parse_getevent_emr(sample_13, "Physical size: 1650x2200")
+        self.assertEqual(info["dev"], "/dev/input/event4")
+        self.assertEqual(info["name"], "wacom_i2c")
+        self.assertEqual((info["raw_max_x"], info["raw_max_y"], info["raw_max_p"]), (27034, 20275, 4095))
+        self.assertAlmostEqual(info["long_mm"], 270.34, places=2)
+        self.assertAlmostEqual(info["short_mm"], 202.75, places=2)
+        self.assertEqual((info["long_px"], info["short_px"]), (2200, 1650))
+
     def test_overlay_http_and_sse(self):
         actions = []
         evt = threading.Event()
