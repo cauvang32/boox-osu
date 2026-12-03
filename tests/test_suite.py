@@ -17,6 +17,12 @@ import boox_overlay
 
 
 class BooxCrossPlatformTests(unittest.TestCase):
+    def test_engine_path_realpath(self):
+        expected_dir = os.path.realpath(ROOT_DIR)
+        self.assertEqual(os.path.realpath(boox_gui.APP_DIR), expected_dir)
+        expected_name = "boox_engine.exe" if sys.platform == "win32" else "boox_engine"
+        self.assertEqual(os.path.realpath(boox_gui.ENGINE_PATH), os.path.join(expected_dir, expected_name))
+
     def test_engine_self_test(self):
         self.assertTrue(
             os.path.exists(boox_gui.ENGINE_PATH),

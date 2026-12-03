@@ -15,9 +15,9 @@ import boox_overlay
 
 IS_WINDOWS = (sys.platform == "win32")
 APP_DIR = (
-    os.path.dirname(os.path.abspath(sys.executable))
+    os.path.dirname(os.path.realpath(sys.executable))
     if getattr(sys, "frozen", False)
-    else os.path.dirname(os.path.abspath(__file__))
+    else os.path.dirname(os.path.realpath(__file__))
 )
 ENGINE_PATH = os.path.join(APP_DIR, "boox_engine.exe" if IS_WINDOWS else "boox_engine")
 if IS_WINDOWS:
@@ -348,7 +348,7 @@ def detect_emr_device(adb_target="AUTO"):
 class BooxStudioV4:
     def __init__(self, root):
         self.root = root
-        self.root.title("Boox Tablet Studio v4 — Ultimate Edition")
+        self.root.title("Boox Tablet Studio v4.2 — Ultimate Edition")
         self.root.resizable(False, False)
 
         self.proc = None

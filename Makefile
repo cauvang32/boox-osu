@@ -13,7 +13,10 @@ TARGETS := boox_engine boox_tablet
 ENGINE_LDFLAGS := -lm
 endif
 
-.PHONY: all clean test install-udev install-quirks
+PREFIX_BIN := $(HOME)/.local/bin
+APP_DIR := $(HOME)/.local/share/applications
+
+.PHONY: all clean test install uninstall install-udev install-quirks
 
 all: $(TARGETS)
 
@@ -27,11 +30,29 @@ test: all
 	./boox_engine$(EXE) --self-test
 	$(PYTHON) -m unittest discover -s tests -v
 
+install: all
+ifneq ($(OS),Windows_NT)
+	mkdir -p $(PREFIX_BIN) $(APP_DIR)
+	chmod +x "$(CURDIR)/boox_gui.py" "$(CURDIR)/boox_overlay.py"
+	ln -sfn "$(CURDIR)/boox_gui.py" "$(PREFIX_BIN)/boox-gui"
+	printf '[Desktop Entry]\nName=Boox Tablet Studio\nComment=Low-latency Onyx Boox EMR bridge for osu! and drawing\nExec=$(CURDIR)/boox_gui.py\nPath=$(CURDIR)\nIcon=input-tablet\nTerminal=false\nType=Application\nCategories=Utility;Game;\n' > "$(APP_DIR)/boox-tablet-studio.desktop"
+	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APP_DIR)" || true
+	@echo "Installed: $(PREFIX_BIN)/boox-gui and $(APP_DIR)/boox-tablet-studio.desktop"
+endif
+
+uninstall:
+ifneq ($(OS),Windows_NT)
+	rm -f "$(PREFIX_BIN)/boox-gui" "$(APP_DIR)/boox-tablet-studio.desktop"
+	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APP_DIR)" || true
+endif
+
 clean:
 	rm -f boox_engine boox_engine.exe boox_tablet
 
 install-udev:
-	@echo 'KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-boox-uinput.rules
+	echo "uinput" | sudo tee /etc/modules-load.d/uinput.conf >/dev/null
+	sudo modprobe uinput
+	echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess", MODE="0660", GROUP="uinput"' | sudo tee /etc/udev/rules.d/60-boox-uinput.rules >/dev/null
 	sudo groupadd -f uinput
 	sudo usermod -aG uinput "$$USER"
 	sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
