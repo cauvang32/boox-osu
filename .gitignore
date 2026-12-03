@@ -1,0 +1,13 @@
+# Compiled binaries
+boox_engine
+boox_tablet
+*.o
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temporary / OS files
+*.tmp
+.DS_Store
