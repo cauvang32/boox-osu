@@ -264,6 +264,14 @@ const DECKS = {
     ["🔉 Vol -", "VOL_DN"],
     ["🔊 Vol +", "VOL_UP"],
     ["⇄ Đổi Profile", "NEXT_PROFILE"]
+  ],
+  3: [
+    ["🔄 Retry (~)", "OSU_RETRY"],
+    ["👁 Ẩn HUD", "OSU_HUD"],
+    ["🎲 Random (F2)", "OSU_RANDOM"],
+    ["⏸ Pause (Esc)", "OSU_PAUSE"],
+    ["🔊 Vol +", "VOL_UP"],
+    ["⇄ Đổi Profile", "NEXT_PROFILE"]
   ]
 };
 
@@ -298,7 +306,12 @@ async function sendAct(act, el) {
 }
 
 function buildDeck(mode, profile) {
-  const titles = { 0: "STREAM DECK — osu!", 1: "STREAM DECK — Vẽ / Artist", 2: "STREAM DECK — Trackpad" };
+  const titles = {
+    0: "STREAM DECK — osu!",
+    1: "STREAM DECK — Vẽ / Artist",
+    2: "STREAM DECK — Trackpad",
+    3: "STREAM DECK — Wacom CTL-672 (OTD)"
+  };
   document.getElementById("deck-title").textContent = (titles[mode] || "STREAM DECK") + " (" + (profile || "") + ")";
   if (mode === curMode) return;
   curMode = mode;

@@ -41,7 +41,7 @@ jobs:
       - name: Package Linux release tarball
         run: |
           mkdir -p release/boox-osu-linux-x86_64
-          cp boox_engine boox_tablet boox_gui.py boox_overlay.py Makefile README.md LICENSE release/boox-osu-linux-x86_64/
+          cp boox_engine boox_tablet boox_gui.py boox_overlay.py boox_engine.c boox_wacom.h boox_tablet.c Makefile README.md LICENSE release/boox-osu-linux-x86_64/
           tar -czf release/boox-osu-linux-x86_64.tar.gz -C release boox-osu-linux-x86_64
 
       - name: Upload Linux artifact
@@ -73,7 +73,7 @@ jobs:
       - name: Compile standalone boox_engine.exe
         shell: msys2 {0}
         run: |
-          gcc -O2 -Wall -Wextra -static -static-libgcc -o boox_engine.exe boox_engine.c -luser32 -lwinmm -lm
+          gcc -O2 -Wall -Wextra -static -static-libgcc -o boox_engine.exe boox_engine.c -luser32 -lwinmm -lws2_32 -lm
 
       - name: Run C engine self-test
         run: .\boox_engine.exe --self-test

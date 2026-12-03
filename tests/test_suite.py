@@ -1,5 +1,7 @@
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -155,6 +157,117 @@ class BooxCrossPlatformTests(unittest.TestCase):
                 boox_gui.CONFIG_DIR = orig_dir
                 boox_gui.CONFIG_FILE = orig_cfg
                 boox_gui.OLD_V3_FILE = orig_v3
+
+    def test_usbip_wacom_ctl672_protocol(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [boox_gui.ENGINE_PATH, "--test-usbip", str(port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        try:
+            ready = proc.stdout.readline().strip()
+            self.assertEqual(ready, f"USBIP_READY {port}")
+
+            def recv_exact(sock, n):
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        raise AssertionError(f"EOF after {len(buf)}/{n} bytes")
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            def submit_urb(sock, seq, direction, ep, setup=b"\x00" * 8, out_data=b"", buf_len=None):
+                blen = len(out_data) if (direction == 0 and buf_len is None) else (buf_len or 0)
+                hdr = struct.pack(">IIIII", 1, seq, 0x00010002, direction, ep)
+                hdr += struct.pack(">Iiiii", 0, blen, 0, 0, 0) + setup
+                sock.sendall(hdr + out_data)
+                rhdr = recv_exact(sock, 48)
+                rcmd, rseq, _, _, _, rstatus, rlen = struct.unpack(">IIIIIii", rhdr[:28])
+                self.assertEqual(rcmd, 3)
+                self.assertEqual(rseq, seq)
+                payload = recv_exact(sock, rlen) if (direction == 1 and rlen > 0) else b""
+                return rstatus, payload
+
+            # 1) OP_REQ_DEVLIST -> OP_REP_DEVLIST
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s1:
+                s1.sendall(struct.pack(">HHI", 0x0111, 0x8005, 0))
+                rep = recv_exact(s1, 328)
+                ver, cmd, st, ndev = struct.unpack(">HHII", rep[:12])
+                self.assertEqual((ver, cmd, st, ndev), (0x0111, 0x0005, 0, 1))
+                busid = rep[268:300].split(b"\x00", 1)[0]
+                vid, pid = struct.unpack(">HH", rep[312:316])
+                self.assertEqual(busid, b"1-1")
+                self.assertEqual((vid, pid), (0x056A, 0x037B))
+
+            # 2) OP_REQ_IMPORT -> URB enumeration + OTD SET_REPORT + Wacom report
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s2:
+                s2.sendall(struct.pack(">HHI32s", 0x0111, 0x8003, 0, b"1-1"))
+                rep = recv_exact(s2, 320)
+                ver, cmd, st = struct.unpack(">HHI", rep[:8])
+                self.assertEqual((ver, cmd, st), (0x0111, 0x0003, 0))
+                vid, pid = struct.unpack(">HH", rep[308:312])
+                self.assertEqual((vid, pid), (0x056A, 0x037B))
+
+                # GET_DESCRIPTOR(DEVICE)
+                st, dev = submit_urb(s2, 1, 1, 0, setup=struct.pack("<BBHHH", 0x80, 0x06, 0x0100, 0, 18), buf_len=18)
+                self.assertEqual(st, 0)
+                self.assertEqual(len(dev), 18)
+                d_vid, d_pid = struct.unpack("<HH", dev[8:12])
+                self.assertEqual((d_vid, d_pid), (0x056A, 0x037B))
+
+                # GET_DESCRIPTOR(CONFIGURATION)
+                st, cfg = submit_urb(s2, 2, 1, 0, setup=struct.pack("<BBHHH", 0x80, 0x06, 0x0200, 0, 34), buf_len=34)
+                self.assertEqual(st, 0)
+                self.assertEqual(len(cfg), 34)
+                rdesc_len = struct.unpack("<H", cfg[25:27])[0]
+                self.assertEqual(rdesc_len, 228)
+                self.assertEqual(cfg[29], 0x81)
+
+                # GET_DESCRIPTOR(HID_REPORT)
+                st, rdesc = submit_urb(s2, 3, 1, 0, setup=struct.pack("<BBHHH", 0x81, 0x06, 0x2200, 0, 228), buf_len=228)
+                self.assertEqual(st, 0)
+                self.assertEqual(len(rdesc), 228)
+                self.assertTrue(rdesc.startswith(b"\x05\x01\x09\x02"))
+
+                # OTD FeatureInitReport ["AgI="] -> SET_REPORT(0x02, 0x02)
+                st, _ = submit_urb(
+                    s2, 4, 0, 0,
+                    setup=struct.pack("<BBHHH", 0x21, 0x09, 0x0302, 0, 2),
+                    out_data=b"\x02\x02",
+                )
+                self.assertEqual(st, 0)
+
+                # Interrupt IN on EP1 -> 10-byte Wacom CTL-672 report
+                st, wrep = submit_urb(s2, 5, 1, 1, buf_len=10)
+                self.assertEqual(st, 0)
+                self.assertEqual(len(wrep), 10)
+                self.assertEqual(wrep[0], 0x02)
+                self.assertEqual(wrep[1] & 0xE1, 0xE1)
+                wx, wy = struct.unpack("<HH", wrep[2:6])
+                self.assertEqual((wx, wy), (10000, 5000))
+
+                # CMD_UNLINK -> RET_UNLINK
+                uhdr = struct.pack(">IIIII", 2, 6, 0x00010002, 0, 0) + struct.pack(">I", 99) + (b"\x00" * 24)
+                s2.sendall(uhdr)
+                urep = recv_exact(s2, 48)
+                ucmd, useq = struct.unpack(">II", urep[:8])
+                self.assertEqual((ucmd, useq), (4, 6))
+
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
 
 
 if __name__ == "__main__":

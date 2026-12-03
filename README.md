@@ -26,13 +26,14 @@ Low-latency **Linux & Windows** tablet bridge and Studio GUI that turns an **Ony
 | **Mode 0: osu! Gaming (Absolute)** | `/dev/uinput` Absolute Pointer (`Boox Note Air EMR Studio`, `ABS_X`/`ABS_Y`) | `SendInput` (`MOUSEEVENTF_ABSOLUTE \| MOUSEEVENTF_VIRTUALDESK`) |
 | **Mode 1: Artist / Drawing (Stylus)** | `/dev/uinput` Stylus (`4096` pressure, `±63` tilt, hover distance) | Windows Ink `CreateSyntheticPointerDevice(PT_PEN)` (`1024` pressure, tilt, barrel/eraser) |
 | **Mode 2: Trackpad (Relative)** | `/dev/uinput` Relative Mouse (`REL_X`/`REL_Y`) | `SendInput` relative `MOUSEEVENTF_MOVE` |
+| **Mode 3: Official Wacom CTL-672 (OTD)** | `/dev/uhid` Virtual USB HID (`0x056A:0x037B` `Wacom One by Wacom M Pen`, `228B` descriptor) | Built-in USB/IP v1.1.1 server (`127.0.0.1:3240`) + `usbip-win2` (`0x056A:0x037B` `CTL-672`) |
 | **Stream Deck Macros** | Virtual keyboard (`/dev/uinput` `Boox Stream Deck Macro Pad`) | `SendInput` (`INPUT_KEYBOARD`) |
 | **Multi-Monitor Detection** | GNOME Wayland (`Mutter.DisplayConfig` / `gdctl`) & X11 (`xrandr`) | Win32 DPI-aware `EnumDisplayMonitors` + `EnumDisplaySettingsW` |
 | **Config Storage** | `~/.config/boox-tablet/studio_v4.json` | `%APPDATA%\boox-tablet\studio_v4.json` |
 
-### Why Direct Absolute Pointer for osu! (Instead of Spoofing a Wacom Device)?
-- **Linux:** Spoofing a Wacom `BTN_TOOL_PEN` device on `uinput` causes `libinput` to enable tablet smoothing and GNOME/`libwacom` to override your monitor/area mapping, while OpenTabletDriver still cannot read `uinput` (it requires raw `hidraw`/`libusb`). Outputting a plain `uinput` absolute pointer matches OpenTabletDriver's own Linux output layer and gives you the shortest path from `adb` to osu!.
-- **Windows:** `SendInput` absolute virtual-desktop coordinates give zero-driver cursor positioning for **osu!lazer** and **osu!stable** (with **Raw Input disabled**), while Mode 1 injects native Windows Ink `PT_PEN` events for Krita, Photoshop, Clip Studio Paint, and OneNote.
+### Why Mode 0 vs Mode 3 (Official Wacom CTL-672)?
+- **Mode 0 (Direct Absolute Pointer — Fastest Raw Latency):** Outputs directly to `/dev/uinput` (Linux) or `SendInput` (Windows) with zero extra driver hops.
+- **Mode 3 (Official Wacom CTL-672 — Full OpenTabletDriver & Native Wacom Support):** Emulates an authentic **Wacom One by Wacom Medium (`CTL-672`, `VID 0x056A / PID 0x037B`)** at the HID/USB level (`/dev/uhid` on Linux, USB/IP virtual USB device via `usbip-win2` on Windows) so **OpenTabletDriver**, **osu!lazer's built-in tablet driver**, and **native Wacom/Linux kernel `wacom` drivers** recognize your **Boox Note Air 2** as a real Wacom CTL-672 with 1:1 physical millimeter mapping (`100 units/mm`).
 
 ---
 
@@ -114,7 +115,7 @@ Follow these steps on your Boox tablet before connecting to either Windows or Li
    pacman -S --needed mingw-w64-ucrt-x86_64-gcc
    git clone https://github.com/cauvang32/boox-osu.git
    cd boox-osu
-   gcc -O2 -Wall -Wextra -static -static-libgcc -o boox_engine.exe boox_engine.c -luser32 -lwinmm -lm
+   gcc -O2 -Wall -Wextra -static -static-libgcc -o boox_engine.exe boox_engine.c -luser32 -lwinmm -lws2_32 -lm
    ./boox_engine.exe --self-test
    ```
 3. Run from source (`python boox_gui.py`) or build standalone `BooxStudio.exe`:
@@ -218,7 +219,20 @@ Click **🌐 Live + Deck Boox** to open the live area outline and Touch Stream D
 - Tap **⛶ Toàn màn hình** on the Boox, keep Hand Touch off, and tap any macro button (`Retry ~`, `Hide HUD Shift+Tab`, `Random F2`, `Pause Esc`, `Undo`, `Redo`, `Switch Profile`) with the pen tip.
 - Or click **🖼 PNG 1:1** to export an offline static `1872×1404` / `1404×1872` guide image to `/sdcard/Pictures/BooxArea/boox_area.png` and `/sdcard/noteTemplate/boox_area.png`.
 
-### 3. Wireless Drawing with ADB Wi-Fi
+### 3. Official Wacom CTL-672 Mode (OpenTabletDriver & Native Wacom — Boox Note Air 2)
+
+Select the built-in profile **`Boox Note Air 2 — Wacom CTL-672 (OTD)`** (or Mode **`3. Official Wacom CTL-672`**) to expose your Boox as a real **Wacom CTL-672 (`0x056A:0x037B`, `216 × 135 mm` at `100 units/mm`)**:
+- **1:1 Boox Note Air 2 Calibration:** Your Note Air 2's active digitizer (`209.66 × 157.25 mm` at `100 units/mm`) maps directly 1:1 in physical millimeters into the CTL-672 coordinate space (`0..21600 × 0..13500`), so every mm you configure in OpenTabletDriver (or osu!lazer) matches real ruler millimeters on the Boox glass!
+- **Setup on Linux:**
+  1. Ensure `make install-udev` has been run once (unlocks `/dev/uhid` and `hidraw` for `056A:037B`).
+  2. Start **Mode 3** in Boox Tablet Studio (`boox-gui`), then open **OpenTabletDriver** (or **osu!lazer** with built-in tablet support) — it detects **`Wacom CTL-672`** automatically!
+  3. *(Note: On Linux, follow [OpenTabletDriver's Linux guide](https://opentabletdriver.net/Wiki/Install/Linux) to blacklist the `wacom` kernel module if using OTD; if you keep `wacom` loaded instead of OTD, Linux/GNOME treats the Boox as a native Wacom tablet with pressure & GNOME Wacom settings.)*
+- **Setup on Windows 10 / 11:**
+  1. Install **`usbip-win2`** once from [vadimgrn/usbip-win2 Releases](https://github.com/vadimgrn/usbip-win2/releases) (`USBip-x64.exe` — signed UDE virtual USB client driver).
+  2. Start **Mode 3** in `BooxStudio.exe` (`boox_engine.exe` starts a built-in USB/IP server on `127.0.0.1:3240` and `BooxStudio.exe` automatically runs `usbip attach -r 127.0.0.1 -b 1-1`).
+  3. Open **OpenTabletDriver** (or **osu!lazer** / **Wacom drivers**) — Windows sees a genuine USB **`Wacom CTL-672`** (`VID 0x056A / PID 0x037B`)! *(On Windows, if OTD asks for WinUSB or HID permissions, follow OTD's standard Windows instructions; no Zadig is needed when using standard HID/OTD unless OTD prompts for WinUSB.)*
+
+### 4. Wireless Drawing with ADB Wi-Fi
 For casual drawing/trackpad without a cable:
 1. Connect your Boox to the same Wi-Fi network as your PC and plug in USB once.
 2. Open **Tab 5 (Kết nối)** and click **📡 Kích hoạt ADB Wi-Fi từ cáp USB**.

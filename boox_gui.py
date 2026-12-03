@@ -110,7 +110,28 @@ BUILTIN_PROFILES = {
         "filter_type": 3, "filter_p1": 0.10, "filter_p2": 0.0,
         "btn1_act": 1, "mouse_sens": 1.8, "tip_thresh": 40,
     },
+    "Boox Note Air 2 — Wacom CTL-672 (OTD)": {
+        "mode": 3, "rot": 0, "area_w": 209.6, "area_h": 135.0, "off_x": 0.0, "off_y": 0.0,
+        "lock_ratio": False, "no_click": False, "out_hz": 0,
+        "filter_type": 0, "filter_p1": 0.15, "filter_p2": 0.90, "btn1_act": 0,
+        "p_gamma": 1.0, "tip_thresh": 0,
+    },
 }
+
+
+def _find_usbip_exe():
+    if not IS_WINDOWS:
+        return None
+    p = shutil.which("usbip")
+    if p:
+        return p
+    for cand in (
+        r"C:\Program Files\USBip\usbip.exe",
+        r"C:\Program Files (x86)\USBip\usbip.exe",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
 
 HEAT_PALETTE = ["#22d3ee", "#4ade80", "#facc15", "#fb923c", "#f43f5e"]
 
@@ -700,6 +721,7 @@ class BooxStudioV4:
             "osu! Gaming — Absolute (Khóa màn hình, 0ms)": 0,
             "Artist / Vẽ — Stylus (4096 lực nhấn + Nghiêng)": 1,
             "Mouse / Trackpad — Tọa độ tương đối": 2,
+            "Official Wacom CTL-672 — OpenTabletDriver / Native Wacom": 3,
         }
         mode_rev = {v: k for k, v in self.mode_map.items()}
         self.var_mode = tk.StringVar(value=mode_rev.get(self.cfg["mode"], "osu! Gaming — Absolute (Khóa màn hình, 0ms)"))
@@ -707,7 +729,7 @@ class BooxStudioV4:
         rm = ttk.Frame(t_pen, style="Card.TFrame")
         rm.pack(fill="x", pady=(0, 6))
         ttk.Label(rm, text="Chế độ:").pack(side="left")
-        cb_mode = ttk.Combobox(rm, textvariable=self.var_mode, values=list(self.mode_map.keys()), state="readonly", width=39)
+        cb_mode = ttk.Combobox(rm, textvariable=self.var_mode, values=list(self.mode_map.keys()), state="readonly", width=44)
         cb_mode.pack(side="right")
         cb_mode.bind("<<ComboboxSelected>>", self.on_mode_changed)
 
@@ -1485,9 +1507,13 @@ class BooxStudioV4:
         lines = []
         if IS_WINDOWS:
             lines.append("[OK] OS Backend: Windows SendInput + Windows Ink Pen Injection")
+            usbip_bin = _find_usbip_exe()
+            lines.append(f"[{'OK' if usbip_bin else 'INFO'}] usbip-win2 (Mode 3 Wacom/OTD): {usbip_bin or 'Chưa cài (cần nếu dùng Mode 3 OTD)'}")
         else:
             uinput_ok = os.access("/dev/uinput", os.W_OK)
-            lines.append(f"[{'OK' if uinput_ok else 'LỖI'}] /dev/uinput: {'Sẵn sàng (Pointer + Stream Deck)' if uinput_ok else 'Chưa có quyền (Log out/in lại)'}")
+            uhid_ok = os.access("/dev/uhid", os.W_OK)
+            lines.append(f"[{'OK' if uinput_ok else 'LỖI'}] /dev/uinput: {'Sẵn sàng (Pointer + Stream Deck)' if uinput_ok else 'Chưa có quyền (make install-udev)'}")
+            lines.append(f"[{'OK' if uhid_ok else 'CẢNH BÁO'}] /dev/uhid (Mode 3 Wacom/OTD): {'Sẵn sàng' if uhid_ok else 'Chưa có quyền (make install-udev)'}")
         lines.append(f"[{'OK' if os.path.exists(ENGINE_PATH) else 'LỖI'}] Engine v4: {ENGINE_PATH}")
         target = self.var_adb_target.get().strip() or "AUTO"
         lines.append(f"[OK] Đích ADB hiện tại: {target}")
@@ -1677,6 +1703,42 @@ class BooxStudioV4:
             pass
         self.msg_q.put(("STOPPED", proc))
 
+    def _attach_usbip_win(self, usbip_bin):
+        time.sleep(0.15)
+        try:
+            res = subprocess.run(
+                [usbip_bin, "attach", "-r", "127.0.0.1", "-b", "1-1"],
+                capture_output=True, text=True, timeout=6, **_subproc_kwargs()
+            )
+            msg = (res.stdout or res.stderr or "").strip()
+            self.msg_q.put(("USBIP_ATTACHED", (res.returncode == 0, msg)))
+        except Exception as e:
+            self.msg_q.put(("USBIP_ATTACHED", (False, str(e))))
+
+    def _detach_usbip_win(self):
+        usbip_bin = _find_usbip_exe()
+        if not usbip_bin:
+            return
+        kw = _subproc_kwargs()
+        ports = []
+        try:
+            out = subprocess.check_output([usbip_bin, "port"], text=True, stderr=subprocess.STDOUT, timeout=3, **kw)
+            cur_port = None
+            for line in out.splitlines():
+                pm = re.match(r"^\s*Port\s+(\d+)\s*:", line, re.IGNORECASE)
+                if pm:
+                    cur_port = pm.group(1)
+                elif cur_port is not None and ("056a:037b" in line.lower() or "1-1" in line):
+                    ports.append(cur_port)
+                    cur_port = None
+        except Exception:
+            ports = ["0"]
+        for port in ports:
+            try:
+                subprocess.run([usbip_bin, "detach", "-p", port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, **kw)
+            except Exception:
+                pass
+
     def _drain_engine_queue(self):
         latest_pos = None
         latest_stat = None
@@ -1690,10 +1752,42 @@ class BooxStudioV4:
             elif kind == "STAT":
                 latest_stat = payload
             elif kind == "READY":
-                self.lbl_hz.config(
-                    text="Đã kết nối v4! Rê bút trên Boox để xem Hz & Heatmap.",
-                    fg=self.theme["green"]
-                )
+                if self.running_mode == 3:
+                    if IS_WINDOWS:
+                        usbip_bin = _find_usbip_exe()
+                        if usbip_bin:
+                            self.lbl_hz.config(
+                                text="Đang gắn Wacom CTL-672 ảo qua usbip-win2...",
+                                fg=self.theme["yellow"]
+                            )
+                            threading.Thread(target=self._attach_usbip_win, args=(usbip_bin,), daemon=True).start()
+                        else:
+                            self.lbl_hz.config(
+                                text="Wacom CTL-672 USB/IP server chạy tại 127.0.0.1:3240 (Cần usbip-win2 để attach)",
+                                fg=self.theme["yellow"]
+                            )
+                    else:
+                        self.lbl_hz.config(
+                            text="Đã kết nối Wacom CTL-672 (/dev/uhid)! Sẵn sàng cho OpenTabletDriver / Wacom.",
+                            fg=self.theme["green"]
+                        )
+                else:
+                    self.lbl_hz.config(
+                        text="Đã kết nối v4! Rê bút trên Boox để xem Hz & Heatmap.",
+                        fg=self.theme["green"]
+                    )
+            elif kind == "USBIP_ATTACHED":
+                ok, msg = payload
+                if ok:
+                    self.lbl_hz.config(
+                        text="Đã gắn Wacom CTL-672 (056a:037b)! Sẵn sàng cho OpenTabletDriver.",
+                        fg=self.theme["green"]
+                    )
+                else:
+                    self.lbl_hz.config(
+                        text=f"Lỗi usbip attach ({msg or 'chạy với Admin nếu cần'})",
+                        fg=self.theme["yellow"]
+                    )
             elif kind == "ERR":
                 self.handle_engine_error(payload)
             elif kind == "ACTION":
@@ -1729,7 +1823,11 @@ class BooxStudioV4:
 
     def handle_engine_error(self, err):
         if err.startswith("uinput:"):
-            messagebox.showerror("Chưa có quyền /dev/uinput", f"Lỗi: {err}\n\nSensei hãy Log out rồi Log in lại Ubuntu 1 lần.")
+            messagebox.showerror("Chưa có quyền /dev/uinput", f"Lỗi: {err}\n\nSensei hãy chạy 'make install-udev' và Log out/Log in lại Ubuntu 1 lần.")
+        elif err.startswith("uhid:"):
+            messagebox.showerror("Chưa có quyền /dev/uhid", f"Lỗi: {err}\n\nMode 3 (Official Wacom CTL-672 / OTD) cần quyền /dev/uhid.\nHãy chạy 'make install-udev' và mở lại app.")
+        elif err == "usbip_bind_failed":
+            messagebox.showerror("Lỗi cổng USB/IP 3240", "Không mở được cổng 127.0.0.1:3240 cho Wacom CTL-672 ảo. Hãy kiểm tra xem có tiến trình USB/IP nào khác đang chạy không.")
         elif err == "adb_spawn_failed":
             messagebox.showerror("Thiếu adb", "Không chạy được adb.exe — hãy cài Android Platform Tools (winget install Google.PlatformTools) và thêm vào PATH.")
             self.lbl_hz.config(text="Thiếu adb trong PATH", fg=self.theme["red"])
@@ -1739,6 +1837,8 @@ class BooxStudioV4:
             self.lbl_hz.config(text=f"Lỗi: {err}", fg=self.theme["red"])
 
     def stop_engine(self):
+        if IS_WINDOWS and self.running_mode == 3:
+            self._detach_usbip_win()
         proc = self.proc
         self.proc = None
         if proc and proc.poll() is None:

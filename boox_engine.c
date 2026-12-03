@@ -14,6 +14,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
 
@@ -38,6 +40,7 @@
 #else
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/uhid.h>
 #include <linux/uinput.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -46,6 +49,8 @@
 #include <time.h>
 #include <unistd.h>
 #endif
+
+#include "boox_wacom.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -257,6 +262,30 @@ static int run_self_test(void) {
         }
     }
 
+    if (sizeof(WACOM_CTL672_RDESC) != 228) {
+        fprintf(stderr, "WACOM_CTL672_RDESC size invalid\n");
+        return 9;
+    }
+
+    uint8_t wrep[10];
+    wacom_ctl672_build_report(wrep, 100.0, 50.0, 1, 1, 4095, 0,
+                              1, 0, 0, 0, 0, 1.0, 0, 0, 0);
+    int wx = (int)wrep[2] | ((int)wrep[3] << 8);
+    int wy = (int)wrep[4] | ((int)wrep[5] << 8);
+    int wp = (int)wrep[6] | ((int)wrep[7] << 8);
+    if (wrep[0] != 0x02 || wrep[1] != 0xE1 || wx != 10000 || wy != 5000 || wp != CTL672_MAX_P) {
+        fprintf(stderr, "wacom_ctl672_build_report active failed: flags=0x%02x x=%d y=%d p=%d\n",
+                wrep[1], wx, wy, wp);
+        return 10;
+    }
+
+    wacom_ctl672_build_report(wrep, 100.0, 50.0, 0, 0, 0, 0,
+                              0, 0, 0, 0, 0, 1.0, 0, 0, 0);
+    if (wrep[0] != 0x02 || wrep[1] != 0x00 || wrep[2] != 0 || wrep[6] != 0) {
+        fprintf(stderr, "wacom_ctl672_build_report lift-off failed\n");
+        return 11;
+    }
+
     printf("SELF_TEST_OK\n");
     return 0;
 }
@@ -387,10 +416,24 @@ static void trigger_macro(PendingMacro *pm, const char *name, double now) {
     pm->active = 1;
 }
 
-static void send_output_win(const Config *c, OutState *st,
+static void send_output_win(const Config *c, OutState *st, UsbipWacomServer *usbip_srv,
                             double mx, double my, int touch, int pressure,
-                            int tx, int ty, int dist, int stylus_btn, int rubber_btn,
-                            int *out_cnt) {
+                            int tx, int ty, int dist, int stylus_btn1, int stylus_btn2,
+                            int rubber_btn, int *out_cnt) {
+    if (c->mode == 3) {
+        if (usbip_srv) {
+            uint8_t rep[10];
+            wacom_ctl672_build_report(rep, mx, my, 1, touch, pressure, dist,
+                                      stylus_btn1, stylus_btn2, rubber_btn,
+                                      c->no_click, c->btn1_act, c->p_gamma, c->tip_thresh,
+                                      c->flip_x, c->flip_y);
+            usbip_wacom_push_report(usbip_srv, rep);
+            st->tool_sent = 1;
+            (*out_cnt)++;
+        }
+        return;
+    }
+    int stylus_btn = (stylus_btn1 || stylus_btn2) ? 1 : 0;
     (void)dist;
     int eff_touch = (!c->no_click && touch && (pressure >= c->tip_thresh || c->tip_thresh <= 0)) ? 1 : 0;
 
@@ -514,7 +557,19 @@ static void send_output_win(const Config *c, OutState *st,
     }
 }
 
-static void release_pen_win(const Config *c, OutState *st) {
+static void release_pen_win(const Config *c, OutState *st, UsbipWacomServer *usbip_srv) {
+    if (c->mode == 3) {
+        if (usbip_srv && st->tool_sent) {
+            uint8_t rep[10];
+            wacom_ctl672_build_report(rep, 0.0, 0.0, 0, 0, 0, 0,
+                                      0, 0, 0, c->no_click, c->btn1_act,
+                                      c->p_gamma, c->tip_thresh, c->flip_x, c->flip_y);
+            usbip_wacom_push_report(usbip_srv, rep);
+            st->tool_sent = 0;
+        }
+        st->last_l = 0; st->last_r = 0; st->last_m = 0; st->has_prev_rel = 0;
+        return;
+    }
 #if HAVE_SYNTHETIC_PEN
     if (c->mode == 1 && g_pen_dev && pInjectSynth && st->tool_sent) {
         POINTER_TYPE_INFO pti;
@@ -555,6 +610,7 @@ typedef struct {
     Config cfg;
     OutState st;
     PendingMacro pm;
+    UsbipWacomServer usbip_srv;
     HANDLE hPipeRead;
     HANDLE hJob;
 
@@ -642,7 +698,7 @@ static DWORD WINAPI adb_reader_thread(LPVOID param) {
                     ws->touch_state = 0;
                     ws->stylus_btn1 = 0;
                     ws->stylus_btn2 = 0;
-                    release_pen_win(&ws->cfg, &ws->st);
+                    release_pen_win(&ws->cfg, &ws->st, ws->cfg.mode == 3 ? &ws->usbip_srv : NULL);
                     if (ws->telem_enabled) {
                         write_line_win("POS %.1f %.1f 0 0 0\n", ws->filt_x, ws->filt_y);
                         ws->idle_pos_sent = 1;
@@ -685,10 +741,10 @@ static DWORD WINAPI adb_reader_thread(LPVOID param) {
                 if (ws->cfg.out_hz == 0) {
                     ws->disp_x = ws->filt_x;
                     ws->disp_y = ws->filt_y;
-                    int stylus_btn = (ws->stylus_btn1 || ws->stylus_btn2) ? 1 : 0;
-                    send_output_win(&ws->cfg, &ws->st, ws->disp_x, ws->disp_y,
+                    send_output_win(&ws->cfg, &ws->st, ws->cfg.mode == 3 ? &ws->usbip_srv : NULL,
+                                    ws->disp_x, ws->disp_y,
                                     ws->touch_state, ws->raw_p, ws->raw_tx, ws->raw_ty, ws->raw_dist,
-                                    stylus_btn, ws->rubber_btn, &ws->out_cnt);
+                                    ws->stylus_btn1, ws->stylus_btn2, ws->rubber_btn, &ws->out_cnt);
                 }
             }
         }
@@ -755,6 +811,12 @@ static DWORD WINAPI stdin_reader_thread(LPVOID param) {
     return 0;
 }
 
+static DWORD WINAPI usbip_server_thread(LPVOID param) {
+    WinState *ws = (WinState *)param;
+    usbip_wacom_serve_loop(&ws->usbip_srv);
+    return 0;
+}
+
 static BOOL WINAPI on_ctrl(DWORD ctrl_type) {
     (void)ctrl_type;
     InterlockedExchange(&running, 0);
@@ -764,6 +826,9 @@ static BOOL WINAPI on_ctrl(DWORD ctrl_type) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) {
         return run_self_test();
+    }
+    if (argc >= 3 && strcmp(argv[1], "--test-usbip") == 0) {
+        return usbip_wacom_run_test_server((uint16_t)atoi(argv[2]));
     }
 
     QueryPerformanceFrequency(&qpc_freq);
@@ -825,6 +890,27 @@ int main(int argc, char **argv) {
 
     init_win_apis(ws.cfg.mode);
 
+    int wsa_started = 0;
+    HANDLE hUsbipThread = NULL;
+    if (ws.cfg.mode == 3) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            write_line_win("ERR usbip_bind_failed\n");
+            timeEndPeriod(1);
+            return 6;
+        }
+        wsa_started = 1;
+        usbip_wacom_init(&ws.usbip_srv, USBIP_DEFAULT_PORT, 0);
+        if (usbip_wacom_bind(&ws.usbip_srv) != 0) {
+            usbip_wacom_destroy(&ws.usbip_srv);
+            WSACleanup();
+            write_line_win("ERR usbip_bind_failed\n");
+            timeEndPeriod(1);
+            return 6;
+        }
+        hUsbipThread = CreateThread(NULL, 0, usbip_server_thread, &ws, 0, NULL);
+    }
+
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
     sa.nLength = sizeof(sa);
@@ -867,6 +953,12 @@ int main(int argc, char **argv) {
         CloseHandle(hPipeWrite);
         CloseHandle(ws.hPipeRead);
         kill_adb_child(&ws);
+        if (ws.cfg.mode == 3) {
+            usbip_wacom_stop(&ws.usbip_srv);
+            if (hUsbipThread) { WaitForSingleObject(hUsbipThread, 1000); CloseHandle(hUsbipThread); }
+            usbip_wacom_destroy(&ws.usbip_srv);
+            if (wsa_started) WSACleanup();
+        }
         write_line_win("ERR adb_spawn_failed\n");
         timeEndPeriod(1);
         return 4;
@@ -903,7 +995,7 @@ int main(int argc, char **argv) {
             ws.stylus_btn2 = 0;
             ws.tool_pen_in = 0;
             ws.rubber_btn = 0;
-            release_pen_win(&ws.cfg, &ws.st);
+            release_pen_win(&ws.cfg, &ws.st, ws.cfg.mode == 3 ? &ws.usbip_srv : NULL);
             if (ws.telem_enabled) {
                 write_line_win("POS %.1f %.1f 0 0 0\n", ws.filt_x, ws.filt_y);
                 ws.idle_pos_sent = 1;
@@ -930,10 +1022,10 @@ int main(int argc, char **argv) {
                     ws.disp_x += dx * a;
                     ws.disp_y += dy * a;
                 }
-                int stylus_btn = (ws.stylus_btn1 || ws.stylus_btn2) ? 1 : 0;
-                send_output_win(&ws.cfg, &ws.st, ws.disp_x, ws.disp_y,
+                send_output_win(&ws.cfg, &ws.st, ws.cfg.mode == 3 ? &ws.usbip_srv : NULL,
+                                ws.disp_x, ws.disp_y,
                                 ws.touch_state, ws.raw_p, ws.raw_tx, ws.raw_ty, ws.raw_dist,
-                                stylus_btn, ws.rubber_btn, &ws.out_cnt);
+                                ws.stylus_btn1, ws.stylus_btn2, ws.rubber_btn, &ws.out_cnt);
             }
             sleep_ms = 1;
         } else if (ws.pm.active) {
@@ -976,8 +1068,18 @@ int main(int argc, char **argv) {
     EnterCriticalSection(&state_cs);
     kill_adb_child(&ws);
     release_macro(&ws.pm);
-    release_pen_win(&ws.cfg, &ws.st);
+    release_pen_win(&ws.cfg, &ws.st, ws.cfg.mode == 3 ? &ws.usbip_srv : NULL);
     LeaveCriticalSection(&state_cs);
+
+    if (ws.cfg.mode == 3) {
+        usbip_wacom_stop(&ws.usbip_srv);
+        if (hUsbipThread) {
+            WaitForSingleObject(hUsbipThread, 1000);
+            CloseHandle(hUsbipThread);
+        }
+        usbip_wacom_destroy(&ws.usbip_srv);
+        if (wsa_started) WSACleanup();
+    }
 
     if (ws.hPipeRead) {
         CancelIoEx(ws.hPipeRead, NULL);
@@ -1230,10 +1332,86 @@ static void trigger_macro(int kfd, PendingMacro *pm, const char *name, double no
     }
 }
 
-static void send_output(int ufd, const Config *c, OutState *st,
+static int setup_uhid_wacom(void) {
+    int fd = open("/dev/uhid", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    struct uhid_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = UHID_CREATE2;
+    snprintf((char *)ev.u.create2.name, sizeof(ev.u.create2.name), "Wacom One by Wacom M Pen");
+    snprintf((char *)ev.u.create2.phys, sizeof(ev.u.create2.phys), "usb-boox-0/input0");
+    snprintf((char *)ev.u.create2.uniq, sizeof(ev.u.create2.uniq), "BOOX-NA2-CTL672");
+    ev.u.create2.rd_size = (uint16_t)sizeof(WACOM_CTL672_RDESC);
+    memcpy(ev.u.create2.rd_data, WACOM_CTL672_RDESC, sizeof(WACOM_CTL672_RDESC));
+    ev.u.create2.bus = BUS_USB;
+    ev.u.create2.vendor = WACOM_VID;
+    ev.u.create2.product = WACOM_CTL672_PID;
+    ev.u.create2.version = 0x0100;
+    ev.u.create2.country = 0;
+
+    if (write(fd, &ev, sizeof(ev)) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -2;
+    }
+    return fd;
+}
+
+static void drain_uhid_events(int uhid_fd) {
+    if (uhid_fd < 0) return;
+    struct uhid_event ev;
+    while (read(uhid_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        if (ev.type == UHID_GET_REPORT) {
+            struct uhid_event rep;
+            memset(&rep, 0, sizeof(rep));
+            rep.type = UHID_GET_REPORT_REPLY;
+            rep.u.get_report_reply.id = ev.u.get_report.id;
+            rep.u.get_report_reply.err = 0;
+            rep.u.get_report_reply.size = 2;
+            rep.u.get_report_reply.data[0] = ev.u.get_report.rnum;
+            rep.u.get_report_reply.data[1] = 0x02;
+            if (write(uhid_fd, &rep, sizeof(rep)) < 0) {}
+        } else if (ev.type == UHID_SET_REPORT) {
+            struct uhid_event rep;
+            memset(&rep, 0, sizeof(rep));
+            rep.type = UHID_SET_REPORT_REPLY;
+            rep.u.set_report_reply.id = ev.u.set_report.id;
+            rep.u.set_report_reply.err = 0;
+            if (write(uhid_fd, &rep, sizeof(rep)) < 0) {}
+        }
+    }
+}
+
+static void send_uhid_report(int uhid_fd, const uint8_t rep[10]) {
+    if (uhid_fd < 0) return;
+    struct uhid_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = UHID_INPUT2;
+    ev.u.input2.size = 10;
+    memcpy(ev.u.input2.data, rep, 10);
+    if (write(uhid_fd, &ev, sizeof(ev)) < 0) {}
+}
+
+static void send_output(int ufd, int uhid_fd, const Config *c, OutState *st,
                         double mx, double my, int touch, int pressure,
-                        int tx, int ty, int dist, int stylus_btn, int rubber_btn,
-                        int *out_cnt) {
+                        int tx, int ty, int dist, int stylus_btn1, int stylus_btn2,
+                        int rubber_btn, int *out_cnt) {
+    if (c->mode == 3) {
+        if (uhid_fd >= 0) {
+            uint8_t rep[10];
+            wacom_ctl672_build_report(rep, mx, my, 1, touch, pressure, dist,
+                                      stylus_btn1, stylus_btn2, rubber_btn,
+                                      c->no_click, c->btn1_act, c->p_gamma, c->tip_thresh,
+                                      c->flip_x, c->flip_y);
+            send_uhid_report(uhid_fd, rep);
+            st->tool_sent = 1;
+            (*out_cnt)++;
+        }
+        return;
+    }
+    int stylus_btn = (stylus_btn1 || stylus_btn2) ? 1 : 0;
     int eff_touch = (!c->no_click && touch && (pressure >= c->tip_thresh || c->tip_thresh <= 0)) ? 1 : 0;
     EventBatch b = { .n = 0 };
     OutState next = *st;
@@ -1326,7 +1504,19 @@ static void send_output(int ufd, const Config *c, OutState *st,
     }
 }
 
-static void release_pen(int ufd, const Config *c, OutState *st) {
+static void release_pen(int ufd, int uhid_fd, const Config *c, OutState *st) {
+    if (c->mode == 3) {
+        if (uhid_fd >= 0 && st->tool_sent) {
+            uint8_t rep[10];
+            wacom_ctl672_build_report(rep, 0.0, 0.0, 0, 0, 0, 0,
+                                      0, 0, 0, c->no_click, c->btn1_act,
+                                      c->p_gamma, c->tip_thresh, c->flip_x, c->flip_y);
+            send_uhid_report(uhid_fd, rep);
+            st->tool_sent = 0;
+        }
+        st->last_l = 0; st->last_r = 0; st->last_m = 0; st->has_prev_rel = 0;
+        return;
+    }
     EventBatch b = { .n = 0 };
     OutState next = *st;
     if (next.last_l) { batch_add(&b, EV_KEY, c->mode == 1 ? BTN_TOUCH : BTN_LEFT, 0); next.last_l = 0; }
@@ -1351,6 +1541,9 @@ static void release_pen(int ufd, const Config *c, OutState *st) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) {
         return run_self_test();
+    }
+    if (argc >= 3 && strcmp(argv[1], "--test-usbip") == 0) {
+        return usbip_wacom_run_test_server((uint16_t)atoi(argv[2]));
     }
 
     signal(SIGINT, on_sig);
@@ -1400,15 +1593,25 @@ int main(int argc, char **argv) {
         snprintf(event_dev, sizeof(event_dev), "%s", argv[23]);
     }
 
-    int ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-    if (ufd < 0) {
-        write_line_nb(1, "ERR uinput:%s\n", strerror(errno));
-        return 2;
-    }
-    if (setup_pointer_uinput(ufd, cfg.mode) < 0) {
-        write_line_nb(1, "ERR uinput_create:%s\n", strerror(errno));
-        close(ufd);
-        return 3;
+    int ufd = -1;
+    int uhid_fd = -1;
+    if (cfg.mode == 3) {
+        uhid_fd = setup_uhid_wacom();
+        if (uhid_fd < 0) {
+            write_line_nb(1, "ERR uhid:%s\n", strerror(errno));
+            return 6;
+        }
+    } else {
+        ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (ufd < 0) {
+            write_line_nb(1, "ERR uinput:%s\n", strerror(errno));
+            return 2;
+        }
+        if (setup_pointer_uinput(ufd, cfg.mode) < 0) {
+            write_line_nb(1, "ERR uinput_create:%s\n", strerror(errno));
+            close(ufd);
+            return 3;
+        }
     }
     int kfd = setup_macro_keyboard();
 
@@ -1416,8 +1619,8 @@ int main(int argc, char **argv) {
     if (pipe(pfd) < 0) {
         write_line_nb(1, "ERR pipe:%s\n", strerror(errno));
         if (kfd >= 0) { ioctl(kfd, UI_DEV_DESTROY); close(kfd); }
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
+        if (uhid_fd >= 0) { struct uhid_event uev = { .type = UHID_DESTROY }; if (write(uhid_fd, &uev, sizeof(uev)) < 0) {} close(uhid_fd); }
+        if (ufd >= 0) { ioctl(ufd, UI_DEV_DESTROY); close(ufd); }
         return 4;
     }
 
@@ -1427,8 +1630,8 @@ int main(int argc, char **argv) {
         close(pfd[0]);
         close(pfd[1]);
         if (kfd >= 0) { ioctl(kfd, UI_DEV_DESTROY); close(kfd); }
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
+        if (uhid_fd >= 0) { struct uhid_event uev = { .type = UHID_DESTROY }; if (write(uhid_fd, &uev, sizeof(uev)) < 0) {} close(uhid_fd); }
+        if (ufd >= 0) { ioctl(ufd, UI_DEV_DESTROY); close(ufd); }
         return 5;
     }
     if (pid == 0) {
@@ -1496,11 +1699,16 @@ int main(int argc, char **argv) {
             if (mt < timeout_ms) timeout_ms = mt;
         }
 
-        struct pollfd fds[2];
+        struct pollfd fds[3];
+        int nfds = 2;
         fds[0].fd = afd;          fds[0].events = POLLIN;
         fds[1].fd = STDIN_FILENO; fds[1].events = POLLIN;
+        if (uhid_fd >= 0) {
+            fds[2].fd = uhid_fd; fds[2].events = POLLIN;
+            nfds = 3;
+        }
 
-        int pr = poll(fds, 2, timeout_ms);
+        int pr = poll(fds, (nfds_t)nfds, timeout_ms);
         double t = now_sec();
 
         if (pm.active && t >= pm.release_at) {
@@ -1508,6 +1716,9 @@ int main(int argc, char **argv) {
         }
 
         if (pr > 0) {
+            if (nfds == 3 && (fds[2].revents & POLLIN)) {
+                drain_uhid_events(uhid_fd);
+            }
             if (fds[1].revents & (POLLIN | POLLHUP)) {
                 if (ilen >= sizeof(ibuf) - 1) ilen = 0;
                 ssize_t n = read(STDIN_FILENO, ibuf + ilen, sizeof(ibuf) - 1 - ilen);
@@ -1601,7 +1812,7 @@ int main(int argc, char **argv) {
                                 touch_state = 0;
                                 stylus_btn1 = 0;
                                 stylus_btn2 = 0;
-                                release_pen(ufd, &cfg, &st);
+                                release_pen(ufd, uhid_fd, &cfg, &st);
                                 if (telem_enabled) {
                                     write_line_nb(0, "POS %.1f %.1f 0 0 0\n", filt_x, filt_y);
                                     idle_pos_sent = 1;
@@ -1643,10 +1854,9 @@ int main(int argc, char **argv) {
 
                             if (cfg.out_hz == 0) {
                                 disp_x = filt_x; disp_y = filt_y;
-                                int stylus_btn = (stylus_btn1 || stylus_btn2) ? 1 : 0;
-                                send_output(ufd, &cfg, &st, disp_x, disp_y,
+                                send_output(ufd, uhid_fd, &cfg, &st, disp_x, disp_y,
                                             touch_state, raw_p, raw_tx, raw_ty, raw_dist,
-                                            stylus_btn, rubber_btn, &out_cnt);
+                                            stylus_btn1, stylus_btn2, rubber_btn, &out_cnt);
                             }
                         }
                     }
@@ -1672,7 +1882,7 @@ int main(int argc, char **argv) {
             stylus_btn2 = 0;
             tool_pen_in = 0;
             rubber_btn = 0;
-            release_pen(ufd, &cfg, &st);
+            release_pen(ufd, uhid_fd, &cfg, &st);
             if (telem_enabled) {
                 write_line_nb(0, "POS %.1f %.1f 0 0 0\n", filt_x, filt_y);
                 idle_pos_sent = 1;
@@ -1700,10 +1910,9 @@ int main(int argc, char **argv) {
                     disp_x += dx * a;
                     disp_y += dy * a;
                 }
-                int stylus_btn = (stylus_btn1 || stylus_btn2) ? 1 : 0;
-                send_output(ufd, &cfg, &st, disp_x, disp_y,
+                send_output(ufd, uhid_fd, &cfg, &st, disp_x, disp_y,
                             touch_state, raw_p, raw_tx, raw_ty, raw_dist,
-                            stylus_btn, rubber_btn, &out_cnt);
+                            stylus_btn1, stylus_btn2, rubber_btn, &out_cnt);
             }
         }
 
@@ -1739,7 +1948,7 @@ int main(int argc, char **argv) {
     }
 
     release_macro(kfd, &pm);
-    release_pen(ufd, &cfg, &st);
+    release_pen(ufd, uhid_fd, &cfg, &st);
     close(afd);
     kill(pid, SIGTERM);
     for (int w = 0; w < 20; w++) {
@@ -1755,8 +1964,14 @@ int main(int argc, char **argv) {
         waitpid(pid, NULL, 0);
     }
     if (kfd >= 0) { ioctl(kfd, UI_DEV_DESTROY); close(kfd); }
-    ioctl(ufd, UI_DEV_DESTROY);
-    close(ufd);
+    if (uhid_fd >= 0) {
+        struct uhid_event uev;
+        memset(&uev, 0, sizeof(uev));
+        uev.type = UHID_DESTROY;
+        if (write(uhid_fd, &uev, sizeof(uev)) < 0) {}
+        close(uhid_fd);
+    }
+    if (ufd >= 0) { ioctl(ufd, UI_DEV_DESTROY); close(ufd); }
     return 0;
 }
 #endif
