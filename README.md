@@ -90,11 +90,11 @@ make install-udev     # Log out & log back in once after this
 ```
 *(Optional for Mode 1 Artist drawing on Linux: run `make install-quirks` to disable `libinput` tablet smoothing.)*
 
-### Windows (MSYS2 MinGW-w64 + Python 3.12+)
-1. Install [MSYS2](https://www.msys2.org/), [Python 3.12+](https://www.python.org/downloads/) (with Tcl/Tk enabled), and ADB (`winget install Google.PlatformTools`).
-2. In **MSYS2 MINGW64**:
+### Windows (MSYS2 UCRT64 + Python 3.13+)
+1. Install [MSYS2](https://www.msys2.org/), [Python 3.13+](https://www.python.org/downloads/) (with Tcl/Tk enabled), and ADB (`winget install Google.PlatformTools`).
+2. In **MSYS2 UCRT64**:
    ```bash
-   pacman -S --needed mingw-w64-x86_64-gcc
+   pacman -S --needed mingw-w64-ucrt-x86_64-gcc
    gcc -O2 -Wall -Wextra -static -static-libgcc -o boox_engine.exe boox_engine.c -luser32 -lwinmm -lm
    ```
 3. Launch the GUI from PowerShell / Command Prompt:
@@ -186,7 +186,7 @@ python -m unittest discover -s tests -v
 
 Every push/PR to `main` and every `v*` tag triggers [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 1. **`build-linux` (`ubuntu-latest`):** compiles `boox_engine` & `boox_tablet`, runs `--self-test` + `unittest` under `xvfb-run`, and packages `boox-osu-linux-x86_64.tar.gz`.
-2. **`build-windows` (`windows-latest`):** compiles static `boox_engine.exe` via MSYS2 MinGW-w64, runs `--self-test` + `unittest`, bundles `BooxStudio.exe` via PyInstaller, and packages `boox-osu-windows-x86_64.zip`.
+2. **`build-windows` (`windows-latest`):** compiles static `boox_engine.exe` via MSYS2 UCRT64, runs `--self-test` + `unittest`, bundles `BooxStudio.exe` via PyInstaller, and packages `boox-osu-windows-x86_64.zip`.
 3. **`release` (on `v*` tags):** publishes a GitHub Release with both archives and `SHA256SUMS.txt`.
 
 ---
