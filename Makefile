@@ -1,21 +1,34 @@
 CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra
-LDFLAGS ?= -lm
 
+ifeq ($(OS),Windows_NT)
+EXE := .exe
+PYTHON ?= python
+TARGETS := boox_engine$(EXE)
+ENGINE_LDFLAGS := -static -static-libgcc -luser32 -lwinmm -lm
+else
+EXE :=
+PYTHON ?= python3
 TARGETS := boox_engine boox_tablet
+ENGINE_LDFLAGS := -lm
+endif
 
-.PHONY: all clean install-udev install-quirks
+.PHONY: all clean test install-udev install-quirks
 
 all: $(TARGETS)
 
-boox_engine: boox_engine.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+boox_engine$(EXE): boox_engine.c
+	$(CC) $(CFLAGS) -o $@ $< $(ENGINE_LDFLAGS)
 
 boox_tablet: boox_tablet.c
 	$(CC) $(CFLAGS) -o $@ $<
 
+test: all
+	./boox_engine$(EXE) --self-test
+	$(PYTHON) -m unittest discover -s tests -v
+
 clean:
-	rm -f $(TARGETS)
+	rm -f boox_engine boox_engine.exe boox_tablet
 
 install-udev:
 	@echo 'KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-boox-uinput.rules

@@ -4,18 +4,48 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 import boox_overlay
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ENGINE_PATH = os.path.join(BASE_DIR, "boox_engine")
-CONFIG_DIR = os.path.expanduser("~/.config/boox-tablet")
+IS_WINDOWS = (sys.platform == "win32")
+APP_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+ENGINE_PATH = os.path.join(APP_DIR, "boox_engine.exe" if IS_WINDOWS else "boox_engine")
+if IS_WINDOWS:
+    CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "boox-tablet")
+else:
+    CONFIG_DIR = os.path.expanduser("~/.config/boox-tablet")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "studio_v4.json")
 OLD_V3_FILE = os.path.join(CONFIG_DIR, "studio_v3.json")
+
+
+def _subproc_kwargs():
+    if IS_WINDOWS:
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def _enable_windows_dpi_awareness():
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        try:
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 BOOX_LONG_MM = 209.66
 BOOX_SHORT_MM = 157.25
@@ -85,48 +115,138 @@ BUILTIN_PROFILES = {
 HEAT_PALETTE = ["#22d3ee", "#4ade80", "#facc15", "#fb923c", "#f43f5e"]
 
 
-def detect_monitors():
+def _detect_windows_monitors():
     mons = []
+    if not IS_WINDOWS:
+        return mons
     try:
-        from gi.repository import Gio
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        res = bus.call_sync(
-            "org.gnome.Mutter.DisplayConfig",
-            "/org/gnome/Mutter/DisplayConfig",
-            "org.gnome.Mutter.DisplayConfig",
-            "GetCurrentState",
-            None, None, Gio.DBusCallFlags.NONE, -1, None
+        import ctypes
+        from ctypes import wintypes
+
+        _enable_windows_dpi_awareness()
+
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", ctypes.c_wchar * 32),
+            ]
+
+        class DEVMODEW(ctypes.Structure):
+            _fields_ = [
+                ("dmDeviceName", ctypes.c_wchar * 32),
+                ("dmSpecVersion", wintypes.WORD),
+                ("dmDriverVersion", wintypes.WORD),
+                ("dmSize", wintypes.WORD),
+                ("dmDriverExtra", wintypes.WORD),
+                ("dmFields", wintypes.DWORD),
+                ("dmPositionX", wintypes.LONG),
+                ("dmPositionY", wintypes.LONG),
+                ("dmDisplayOrientation", wintypes.DWORD),
+                ("dmDisplayFixedOutput", wintypes.DWORD),
+                ("dmColor", ctypes.c_short),
+                ("dmDuplex", ctypes.c_short),
+                ("dmYResolution", ctypes.c_short),
+                ("dmTTOption", ctypes.c_short),
+                ("dmCollate", ctypes.c_short),
+                ("dmFormName", ctypes.c_wchar * 32),
+                ("dmLogPixels", wintypes.WORD),
+                ("dmBitsPerPel", wintypes.DWORD),
+                ("dmPelsWidth", wintypes.DWORD),
+                ("dmPelsHeight", wintypes.DWORD),
+                ("dmDisplayFlags", wintypes.DWORD),
+                ("dmDisplayFrequency", wintypes.DWORD),
+                ("dmICMMethod", wintypes.DWORD),
+                ("dmICMIntent", wintypes.DWORD),
+                ("dmMediaType", wintypes.DWORD),
+                ("dmDitherType", wintypes.DWORD),
+                ("dmReserved1", wintypes.DWORD),
+                ("dmReserved2", wintypes.DWORD),
+                ("dmPanningWidth", wintypes.DWORD),
+                ("dmPanningHeight", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.windll.user32
+        MONITORENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
         )
-        _, monitors, logical_monitors, props = res.unpack()
-        layout_mode = props.get("layout-mode", 1)
-        phys = {}
-        for spec, modes, mprops in monitors:
-            conn = spec[0]
-            dname = mprops.get("display-name", conn)
-            cw, ch, chz = 1920, 1080, 60.0
-            for m in modes:
-                if m[6].get("is-current", False):
-                    cw, ch, chz = int(m[1]), int(m[2]), float(m[3])
-                    break
-            phys[conn] = (cw, ch, chz, dname)
-        for lm in logical_monitors:
-            lx, ly, scale, transform, primary, mlist, _ = lm
-            if not mlist:
-                continue
-            conn = mlist[0][0]
-            pw, ph, hz, dname = phys.get(conn, (1920, 1080, 60.0, conn))
-            if transform in (1, 3, 5, 7):
-                pw, ph = ph, pw
-            lw, lh = (pw, ph) if layout_mode == 2 else (int(round(pw / scale)), int(round(ph / scale)))
-            mons.append({
-                "connector": conn, "name": dname,
-                "x": int(lx), "y": int(ly), "w": lw, "h": lh,
-                "pw": pw, "ph": ph, "scale": float(scale), "hz": hz, "primary": bool(primary),
-            })
+
+        def _enum_cb(hmon, _hdc, _rect, _lparam):
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                x = int(mi.rcMonitor.left)
+                y = int(mi.rcMonitor.top)
+                w = max(1, int(mi.rcMonitor.right - mi.rcMonitor.left))
+                h = max(1, int(mi.rcMonitor.bottom - mi.rcMonitor.top))
+                dev_name = mi.szDevice
+                conn = dev_name.replace("\\\\.\\", "") or f"DISP{len(mons)+1}"
+                hz = 60.0
+                dm = DEVMODEW()
+                dm.dmSize = ctypes.sizeof(DEVMODEW)
+                if user32.EnumDisplaySettingsW(dev_name, -1, ctypes.byref(dm)):
+                    if dm.dmDisplayFrequency > 1:
+                        hz = float(dm.dmDisplayFrequency)
+                mons.append({
+                    "connector": conn, "name": conn,
+                    "x": x, "y": y, "w": w, "h": h,
+                    "pw": w, "ph": h, "scale": 1.0, "hz": hz,
+                    "primary": bool(mi.dwFlags & 1),
+                })
+            return True
+
+        cb = MONITORENUMPROC(_enum_cb)
+        user32.EnumDisplayMonitors(None, None, cb, 0)
     except Exception:
         pass
+    return mons
 
-    if not mons:
+
+def detect_monitors():
+    mons = _detect_windows_monitors() if IS_WINDOWS else []
+    if not mons and not IS_WINDOWS:
+        try:
+            from gi.repository import Gio
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            res = bus.call_sync(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "GetCurrentState",
+                None, None, Gio.DBusCallFlags.NONE, -1, None
+            )
+            _, monitors, logical_monitors, props = res.unpack()
+            layout_mode = props.get("layout-mode", 1)
+            phys = {}
+            for spec, modes, mprops in monitors:
+                conn = spec[0]
+                dname = mprops.get("display-name", conn)
+                cw, ch, chz = 1920, 1080, 60.0
+                for m in modes:
+                    if m[6].get("is-current", False):
+                        cw, ch, chz = int(m[1]), int(m[2]), float(m[3])
+                        break
+                phys[conn] = (cw, ch, chz, dname)
+            for lm in logical_monitors:
+                lx, ly, scale, transform, primary, mlist, _ = lm
+                if not mlist:
+                    continue
+                conn = mlist[0][0]
+                pw, ph, hz, dname = phys.get(conn, (1920, 1080, 60.0, conn))
+                if transform in (1, 3, 5, 7):
+                    pw, ph = ph, pw
+                lw, lh = (pw, ph) if layout_mode == 2 else (int(round(pw / scale)), int(round(ph / scale)))
+                mons.append({
+                    "connector": conn, "name": dname,
+                    "x": int(lx), "y": int(ly), "w": lw, "h": lh,
+                    "pw": pw, "ph": ph, "scale": float(scale), "hz": hz, "primary": bool(primary),
+                })
+        except Exception:
+            pass
+
+    if not mons and not IS_WINDOWS:
         try:
             out = subprocess.check_output(["gdctl", "show"], text=True, stderr=subprocess.DEVNULL)
             cur = None
@@ -150,7 +270,7 @@ def detect_monitors():
         except Exception:
             pass
 
-    if not mons:
+    if not mons and not IS_WINDOWS:
         try:
             out = subprocess.check_output(["xrandr", "--listmonitors"], text=True, stderr=subprocess.DEVNULL)
             for line in out.splitlines()[1:]:
@@ -197,7 +317,7 @@ def detect_emr_device(adb_target="AUTO"):
         cmd.extend(["-s", adb_target])
     cmd.extend(["shell", "getevent", "-pl"])
     try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=2)
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=2, **_subproc_kwargs())
     except Exception:
         return "/dev/input/event2", "default /dev/input/event2"
 
@@ -737,7 +857,8 @@ class BooxStudioV4:
         db = ttk.Frame(f_diag, style="Card.TFrame")
         db.pack(fill="x")
         ttk.Button(db, text="Kiểm tra lại", command=self.check_diagnostics).pack(side="left")
-        ttk.Button(db, text="Copy lệnh tắt làm mượt libinput", command=self.copy_quirk_cmd).pack(side="right")
+        btn_txt = "Copy lệnh cài ADB (winget)" if IS_WINDOWS else "Copy lệnh tắt làm mượt libinput"
+        ttk.Button(db, text=btn_txt, command=self.copy_quirk_cmd).pack(side="right")
 
     def _add_spin(self, parent, r, c, label, var, lo, hi, inc, cmd):
         ttk.Label(parent, text=label).grid(row=r, column=c * 2, sticky="w", padx=(0, 4), pady=3)
@@ -1322,18 +1443,19 @@ class BooxStudioV4:
     # ==================== ADB WI-FI & SYSTEM ====================
     def enable_adb_wifi(self):
         try:
-            out = subprocess.check_output(["adb", "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], text=True, timeout=4)
+            kw = _subproc_kwargs()
+            out = subprocess.check_output(["adb", "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], text=True, timeout=4, **kw)
             m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", out)
             if not m:
-                out2 = subprocess.check_output(["adb", "shell", "ip", "route"], text=True, timeout=4)
+                out2 = subprocess.check_output(["adb", "shell", "ip", "route"], text=True, timeout=4, **kw)
                 m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", out2)
             if not m:
                 messagebox.showerror("Không thấy Wi-Fi trên Boox", "Hãy bật Wi-Fi trên Boox cùng mạng với laptop rồi thử lại.")
                 return
             ip = m.group(1)
-            subprocess.run(["adb", "tcpip", "5555"], check=True, timeout=5)
+            subprocess.run(["adb", "tcpip", "5555"], check=True, timeout=5, **kw)
             time.sleep(1.2)
-            res = subprocess.check_output(["adb", "connect", f"{ip}:5555"], text=True, timeout=5)
+            res = subprocess.check_output(["adb", "connect", f"{ip}:5555"], text=True, timeout=5, **kw)
             target = f"{ip}:5555"
             self.var_adb_target.set(target)
             self.save_storage()
@@ -1361,21 +1483,28 @@ class BooxStudioV4:
 
     def check_diagnostics(self):
         lines = []
-        uinput_ok = os.access("/dev/uinput", os.W_OK)
-        lines.append(f"[{'OK' if uinput_ok else 'LỖI'}] /dev/uinput: {'Sẵn sàng (Pointer + Stream Deck)' if uinput_ok else 'Chưa có quyền (Log out/in lại)'}")
+        if IS_WINDOWS:
+            lines.append("[OK] OS Backend: Windows SendInput + Windows Ink Pen Injection")
+        else:
+            uinput_ok = os.access("/dev/uinput", os.W_OK)
+            lines.append(f"[{'OK' if uinput_ok else 'LỖI'}] /dev/uinput: {'Sẵn sàng (Pointer + Stream Deck)' if uinput_ok else 'Chưa có quyền (Log out/in lại)'}")
         lines.append(f"[{'OK' if os.path.exists(ENGINE_PATH) else 'LỖI'}] Engine v4: {ENGINE_PATH}")
         target = self.var_adb_target.get().strip() or "AUTO"
         lines.append(f"[OK] Đích ADB hiện tại: {target}")
-        try:
-            adb_out = subprocess.check_output(["adb", "devices"], text=True, timeout=3)
-            devs = [l.split()[0] for l in adb_out.splitlines()[1:] if "\tdevice" in l]
-            lines.append(f"[{'OK' if devs else 'CẢNH BÁO'}] Thiết bị ADB ({len(devs)}): {', '.join(devs) if devs else 'Chưa thấy máy'}")
-            if devs:
-                dev_path, dev_name = detect_emr_device(target)
-                self._detected_emr = (dev_path, dev_name)
-                lines.append(f"[OK] EMR Node: {dev_path} ({dev_name})")
-        except Exception as e:
-            lines.append(f"[LỖI] ADB: {e}")
+        adb_bin = shutil.which("adb")
+        if IS_WINDOWS and not adb_bin:
+            lines.append("[LỖI] ADB: Chưa có adb.exe trong PATH (winget install Google.PlatformTools)")
+        else:
+            try:
+                adb_out = subprocess.check_output(["adb", "devices"], text=True, timeout=3, **_subproc_kwargs())
+                devs = [l.split()[0] for l in adb_out.splitlines()[1:] if "\tdevice" in l]
+                lines.append(f"[{'OK' if devs else 'CẢNH BÁO'}] Thiết bị ADB ({len(devs)}): {', '.join(devs) if devs else 'Chưa thấy máy'}")
+                if devs:
+                    dev_path, dev_name = detect_emr_device(target)
+                    self._detected_emr = (dev_path, dev_name)
+                    lines.append(f"[OK] EMR Node: {dev_path} ({dev_name})")
+            except Exception as e:
+                lines.append(f"[LỖI] ADB: {e}")
         for m in self.monitors:
             lines.append(f"  • Màn {m['num']}: {m['connector']} ({m['w']}x{m['h']} logic @ {m['x']},{m['y']})")
 
@@ -1386,11 +1515,23 @@ class BooxStudioV4:
 
     def restart_adb(self):
         self.stop_engine()
-        subprocess.run(["adb", "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["adb", "start-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        kw = _subproc_kwargs()
+        subprocess.run(["adb", "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+        subprocess.run(["adb", "start-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
         self.check_diagnostics()
 
     def copy_quirk_cmd(self):
+        if IS_WINDOWS:
+            cmd = "winget install Google.PlatformTools"
+            self.root.clipboard_clear()
+            self.root.clipboard_append(cmd)
+            messagebox.showinfo(
+                "Đã copy lệnh cài ADB",
+                "Đã copy 'winget install Google.PlatformTools' vào clipboard.\n\n"
+                "Lưu ý khi chơi osu!stable trên Windows:\n"
+                "Hãy TẮT 'Raw Input' trong cài đặt osu! để con trỏ Absolute từ Boox hoạt động chuẩn xác."
+            )
+            return
         cmd = (
             "sudo mkdir -p /etc/libinput && printf '[Boox Note Air EMR]\\n"
             "MatchName=Boox Note Air EMR*\\nAttrTabletSmoothing=0\\n' "
@@ -1502,7 +1643,7 @@ class BooxStudioV4:
         try:
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, bufsize=1
+                stderr=subprocess.STDOUT, text=True, bufsize=1, **_subproc_kwargs()
             )
             self.proc = proc
         except Exception as e:
@@ -1589,6 +1730,9 @@ class BooxStudioV4:
     def handle_engine_error(self, err):
         if err.startswith("uinput:"):
             messagebox.showerror("Chưa có quyền /dev/uinput", f"Lỗi: {err}\n\nSensei hãy Log out rồi Log in lại Ubuntu 1 lần.")
+        elif err == "adb_spawn_failed":
+            messagebox.showerror("Thiếu adb", "Không chạy được adb.exe — hãy cài Android Platform Tools (winget install Google.PlatformTools) và thêm vào PATH.")
+            self.lbl_hz.config(text="Thiếu adb trong PATH", fg=self.theme["red"])
         elif err == "adb_disconnected":
             self.lbl_hz.config(text="Mất kết nối ADB — Kiểm tra cáp USB / Wi-Fi trên Boox", fg=self.theme["red"])
         else:
@@ -1627,6 +1771,7 @@ class BooxStudioV4:
 
 
 if __name__ == "__main__":
+    _enable_windows_dpi_awareness()
     root = tk.Tk()
     app = BooxStudioV4(root)
     root.mainloop()

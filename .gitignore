@@ -1,12 +1,17 @@
 # Compiled binaries
 boox_engine
 boox_tablet
+*.exe
 *.o
 
-# Python cache
+# Python / PyInstaller artifacts
 __pycache__/
 *.py[cod]
 *$py.class
+build/
+dist/
+*.spec
+release/
 
 # Temporary / OS files
 *.tmp

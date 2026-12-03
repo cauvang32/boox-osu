@@ -1,21 +1,51 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <errno.h>
-#include <fcntl.h>
-#include <linux/input.h>
-#include <linux/uinput.h>
 #include <math.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <mmsystem.h>
+
+#define EV_SYN          0x00
+#define EV_KEY          0x01
+#define EV_ABS          0x03
+#define SYN_REPORT      0
+
+#define ABS_X           0x00
+#define ABS_Y           0x01
+#define ABS_PRESSURE    0x18
+#define ABS_DISTANCE    0x19
+#define ABS_TILT_X      0x1a
+#define ABS_TILT_Y      0x1b
+
+#define BTN_TOOL_PEN    0x140
+#define BTN_TOOL_RUBBER 0x141
+#define BTN_TOOL_BRUSH  0x142
+#define BTN_TOUCH       0x14a
+#define BTN_STYLUS      0x14b
+#define BTN_STYLUS2     0x14c
+#else
+#include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -35,14 +65,42 @@ struct raw_ev64 {
     int32_t value;
 };
 
-static volatile sig_atomic_t running = 1;
-static void on_sig(int s) { (void)s; running = 0; }
+_Static_assert(sizeof(struct raw_ev64) == 24, "raw_ev64 must be 24 bytes");
 
-static double now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
+typedef struct {
+    int mode;          /* 0=osu Absolute, 1=Artist Pen, 2=Relative Mouse */
+    int rot;
+    double area_w, area_h;
+    double off_x, off_y;
+    double mon_x0, mon_y0, mon_w, mon_h;
+    int no_click;
+    int filter_type;   /* 0=Raw, 1=RadialFollow, 2=OneEuro, 3=AntiChatter */
+    double filter_p1;  /* Radial r_in / 1-Euro min_cutoff / Chatter */
+    double filter_p2;  /* Radial r_out / 1-Euro beta */
+    int out_hz;
+    int btn1_act;      /* 0=Off, 1=Right, 2=Middle, 3=Eraser */
+    double p_gamma;
+    int tip_thresh;
+    double mouse_sens;
+    int flip_x, flip_y;
+} Config;
+
+typedef struct {
+    int last_ox, last_oy;
+    int last_l, last_r, last_m;
+    int tool_sent;
+    int last_p, last_tx, last_ty, last_d;
+    int has_prev_rel;
+    double prev_mx, prev_my;
+    double rem_x, rem_y;
+} OutState;
+
+typedef struct {
+    int active;
+    int keys[4];
+    int nkeys;
+    double release_at;
+} PendingMacro;
 
 static double clampd(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -51,6 +109,909 @@ static double clampd(double v, double lo, double hi) {
 static double alpha_1euro(double dt, double cutoff) {
     double tau = 1.0 / (2.0 * M_PI * fmax(0.1, cutoff));
     return 1.0 / (1.0 + tau / fmax(0.0005, dt));
+}
+
+static void clamp_config(Config *c) {
+    if (c->area_w < 10.0) c->area_w = 10.0;
+    if (c->area_h < 10.0) c->area_h = 10.0;
+    if (c->mon_w < 0.001) c->mon_w = 0.001;
+    if (c->mon_h < 0.001) c->mon_h = 0.001;
+    if (c->p_gamma < 0.2) c->p_gamma = 0.2;
+    if (c->out_hz < 0) c->out_hz = 0;
+    if (c->out_hz > 1000) c->out_hz = 1000;
+}
+
+static void raw_to_mm(int rot, int raw_x, int raw_y, double *mx, double *my) {
+    if (rot == 90) {
+        *mx = (RAW_MAX_Y - raw_y) / UNITS_PER_MM;
+        *my = raw_x / UNITS_PER_MM;
+    } else if (rot == 270) {
+        *mx = raw_y / UNITS_PER_MM;
+        *my = (RAW_MAX_X - raw_x) / UNITS_PER_MM;
+    } else if (rot == 180) {
+        *mx = (RAW_MAX_X - raw_x) / UNITS_PER_MM;
+        *my = (RAW_MAX_Y - raw_y) / UNITS_PER_MM;
+    } else {
+        *mx = raw_x / UNITS_PER_MM;
+        *my = raw_y / UNITS_PER_MM;
+    }
+}
+
+static void mm_to_norm(const Config *c, double mx, double my, double *fx, double *fy) {
+    double nx = clampd((mx - c->off_x) / c->area_w, 0.0, 1.0);
+    double ny = clampd((my - c->off_y) / c->area_h, 0.0, 1.0);
+    if (c->flip_x) nx = 1.0 - nx;
+    if (c->flip_y) ny = 1.0 - ny;
+
+    double pad = 0.0003;
+    *fx = clampd(c->mon_x0 + (pad + nx * (1.0 - 2.0 * pad)) * c->mon_w, 0.0, 1.0);
+    *fy = clampd(c->mon_y0 + (pad + ny * (1.0 - 2.0 * pad)) * c->mon_h, 0.0, 1.0);
+}
+
+static void apply_filter(const Config *c, double mx, double my, double hw_dt,
+                         int pen_active, double *filt_x, double *filt_y,
+                         double *disp_x, double *disp_y,
+                         double *edx, double *edy, int *has_prev_rel) {
+    if (!pen_active || hw_dt > 0.12) {
+        *filt_x = mx; *filt_y = my;
+        *disp_x = mx; *disp_y = my;
+        *edx = 0.0; *edy = 0.0;
+        *has_prev_rel = 0;
+    } else if (c->filter_type == 0) {
+        *filt_x = mx; *filt_y = my;
+    } else if (c->filter_type == 1) {
+        double r_in = fmax(0.0, c->filter_p1);
+        double r_out = fmax(r_in + 0.02, c->filter_p2);
+        double d = hypot(mx - *filt_x, my - *filt_y);
+        if (d > r_in) {
+            double u = clampd((d - r_in) / (r_out - r_in), 0.0, 1.0);
+            double s = u * u * (3.0 - 2.0 * u);
+            *filt_x += s * (mx - *filt_x);
+            *filt_y += s * (my - *filt_y);
+        }
+    } else if (c->filter_type == 2) {
+        double dts = clampd(hw_dt, 0.0005, 0.05);
+        double ad = alpha_1euro(dts, 1.0);
+        *edx += ad * (((mx - *filt_x) / dts) - *edx);
+        *edy += ad * (((my - *filt_y) / dts) - *edy);
+        double speed = hypot(*edx, *edy);
+        double cutoff = fmax(0.5, c->filter_p1) + fmax(0.0, c->filter_p2) * speed;
+        double a = alpha_1euro(dts, cutoff);
+        *filt_x += a * (mx - *filt_x);
+        *filt_y += a * (my - *filt_y);
+    } else {
+        double d = hypot(mx - *filt_x, my - *filt_y);
+        double th = fmax(0.0, c->filter_p1) * 1.2;
+        if (th <= 0.001) {
+            *filt_x = mx; *filt_y = my;
+        } else {
+            double a = (d > th * 3.0) ? 1.0 : clampd(d / (d + th), 0.15, 1.0);
+            *filt_x += a * (mx - *filt_x);
+            *filt_y += a * (my - *filt_y);
+        }
+    }
+}
+
+static int run_self_test(void) {
+    Config c = {
+        .mode = 0, .rot = 0, .area_w = 5.0, .area_h = 5.0,
+        .off_x = 10.0, .off_y = 20.0,
+        .mon_x0 = 0.0, .mon_y0 = 0.0, .mon_w = 0.0, .mon_h = 0.0,
+        .no_click = 1, .filter_type = 0, .filter_p1 = 0.15, .filter_p2 = 0.90,
+        .out_hz = 2000, .btn1_act = 0, .p_gamma = 0.05, .tip_thresh = 0,
+        .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0
+    };
+    clamp_config(&c);
+    if (c.area_w < 10.0 || c.area_h < 10.0 || c.mon_w < 0.001 || c.p_gamma < 0.2 || c.out_hz > 1000) {
+        fprintf(stderr, "clamp_config failed\n");
+        return 1;
+    }
+
+    double mx = 0.0, my = 0.0;
+    raw_to_mm(0, 1000, 2000, &mx, &my);
+    if (fabs(mx - 10.0) > 1e-6 || fabs(my - 20.0) > 1e-6) {
+        fprintf(stderr, "raw_to_mm rot=0 failed\n");
+        return 2;
+    }
+    raw_to_mm(90, 1000, 0, &mx, &my);
+    if (fabs(mx - (RAW_MAX_Y / 100.0)) > 1e-6 || fabs(my - 10.0) > 1e-6) {
+        fprintf(stderr, "raw_to_mm rot=90 failed\n");
+        return 3;
+    }
+    raw_to_mm(180, 0, 0, &mx, &my);
+    if (fabs(mx - (RAW_MAX_X / 100.0)) > 1e-6 || fabs(my - (RAW_MAX_Y / 100.0)) > 1e-6) {
+        fprintf(stderr, "raw_to_mm rot=180 failed\n");
+        return 4;
+    }
+    raw_to_mm(270, 0, 500, &mx, &my);
+    if (fabs(mx - 5.0) > 1e-6 || fabs(my - (RAW_MAX_X / 100.0)) > 1e-6) {
+        fprintf(stderr, "raw_to_mm rot=270 failed\n");
+        return 5;
+    }
+
+    Config mc = {
+        .area_w = 100.0, .area_h = 50.0, .off_x = 10.0, .off_y = 20.0,
+        .mon_x0 = 0.5, .mon_y0 = 0.0, .mon_w = 0.5, .mon_h = 1.0,
+        .flip_x = 1, .flip_y = 0
+    };
+    double fx = 0.0, fy = 0.0;
+    mm_to_norm(&mc, 10.0, 20.0, &fx, &fy);
+    if (fx < 0.99 || fy > 0.01) {
+        fprintf(stderr, "mm_to_norm flip_x failed: fx=%f fy=%f\n", fx, fy);
+        return 6;
+    }
+
+    for (int ft = 0; ft <= 3; ft++) {
+        Config fc = { .filter_type = ft, .filter_p1 = (ft == 2 ? 3.5 : 0.15), .filter_p2 = (ft == 2 ? 0.35 : 0.90) };
+        double fltx = 0.0, flty = 0.0, dx = 0.0, dy = 0.0, edx = 0.0, edy = 0.0;
+        int rel = 1;
+        apply_filter(&fc, 50.0, 40.0, 0.0033, 0, &fltx, &flty, &dx, &dy, &edx, &edy, &rel);
+        if (fabs(fltx - 50.0) > 1e-6 || fabs(flty - 40.0) > 1e-6 || rel != 0) {
+            fprintf(stderr, "apply_filter init failed for type %d\n", ft);
+            return 7;
+        }
+        apply_filter(&fc, 55.0, 44.0, 0.0033, 1, &fltx, &flty, &dx, &dy, &edx, &edy, &rel);
+        if (isnan(fltx) || isnan(flty) || fltx < 50.0 || fltx > 55.0) {
+            fprintf(stderr, "apply_filter step failed for type %d\n", ft);
+            return 8;
+        }
+    }
+
+    printf("SELF_TEST_OK\n");
+    return 0;
+}
+
+#ifdef _WIN32
+
+static volatile LONG running = 1;
+static CRITICAL_SECTION state_cs;
+static CRITICAL_SECTION out_cs;
+static LARGE_INTEGER qpc_freq;
+
+static double now_sec(void) {
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)qpc_freq.QuadPart;
+}
+
+static void write_line_win(const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (len <= 0) return;
+    EnterCriticalSection(&out_cs);
+    fputs(buf, stdout);
+    fflush(stdout);
+    LeaveCriticalSection(&out_cs);
+}
+
+#if defined(PT_PEN) && defined(PEN_MASK_PRESSURE) && defined(POINTER_FEEDBACK_DEFAULT)
+#define HAVE_SYNTHETIC_PEN 1
+typedef HSYNTHETICPOINTERDEVICE (WINAPI *PFN_CreateSyntheticPointerDevice)(
+    POINTER_INPUT_TYPE pointerType, ULONG maxCount, POINTER_FEEDBACK_MODE mode);
+typedef BOOL (WINAPI *PFN_InjectSyntheticPointerInput)(
+    HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO *pointerInfo, UINT32 count);
+typedef VOID (WINAPI *PFN_DestroySyntheticPointerDevice)(
+    HSYNTHETICPOINTERDEVICE device);
+
+static PFN_CreateSyntheticPointerDevice pCreateSynth = NULL;
+static PFN_InjectSyntheticPointerInput pInjectSynth = NULL;
+static PFN_DestroySyntheticPointerDevice pDestroySynth = NULL;
+static HSYNTHETICPOINTERDEVICE g_pen_dev = NULL;
+#else
+#define HAVE_SYNTHETIC_PEN 0
+#endif
+
+static void init_win_apis(int mode) {
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32) {
+        typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+        PFN_SetProcessDpiAwarenessContext pDpiCtx = NULL;
+        FARPROC fp = GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (fp) {
+            memcpy(&pDpiCtx, &fp, sizeof(pDpiCtx));
+            if (!pDpiCtx((HANDLE)(intptr_t)-4)) {
+                pDpiCtx((HANDLE)(intptr_t)-3);
+            }
+        } else {
+            SetProcessDPIAware();
+        }
+#if HAVE_SYNTHETIC_PEN
+        if (mode == 1) {
+            FARPROC f1 = GetProcAddress(u32, "CreateSyntheticPointerDevice");
+            FARPROC f2 = GetProcAddress(u32, "InjectSyntheticPointerInput");
+            FARPROC f3 = GetProcAddress(u32, "DestroySyntheticPointerDevice");
+            if (f1 && f2 && f3) {
+                memcpy(&pCreateSynth, &f1, sizeof(pCreateSynth));
+                memcpy(&pInjectSynth, &f2, sizeof(pInjectSynth));
+                memcpy(&pDestroySynth, &f3, sizeof(pDestroySynth));
+                g_pen_dev = pCreateSynth(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+            }
+        }
+#else
+        (void)mode;
+#endif
+    }
+}
+
+static void release_macro(PendingMacro *pm) {
+    if (!pm->active) return;
+    INPUT ins[4];
+    int cnt = 0;
+    for (int i = pm->nkeys - 1; i >= 0 && cnt < 4; i--) {
+        memset(&ins[cnt], 0, sizeof(INPUT));
+        ins[cnt].type = INPUT_KEYBOARD;
+        ins[cnt].ki.wVk = (WORD)pm->keys[i];
+        ins[cnt].ki.dwFlags = KEYEVENTF_KEYUP;
+        cnt++;
+    }
+    if (cnt > 0) SendInput((UINT)cnt, ins, sizeof(INPUT));
+    pm->active = 0;
+}
+
+static void trigger_macro(PendingMacro *pm, const char *name, double now) {
+    if (pm->active) release_macro(pm);
+
+    int ks[4] = {0};
+    int n = 0;
+    double hold = 0.035;
+
+    if (strcmp(name, "OSU_RETRY") == 0)       { ks[0] = VK_OEM_3; n = 1; hold = 0.52; }
+    else if (strcmp(name, "OSU_HUD") == 0)    { ks[0] = VK_LSHIFT; ks[1] = VK_TAB; n = 2; }
+    else if (strcmp(name, "OSU_RANDOM") == 0) { ks[0] = VK_F2; n = 1; }
+    else if (strcmp(name, "OSU_PAUSE") == 0)  { ks[0] = VK_ESCAPE; n = 1; }
+    else if (strcmp(name, "UNDO") == 0)       { ks[0] = VK_LCONTROL; ks[1] = 'Z'; n = 2; }
+    else if (strcmp(name, "REDO") == 0)       { ks[0] = VK_LCONTROL; ks[1] = VK_LSHIFT; ks[2] = 'Z'; n = 3; }
+    else if (strcmp(name, "BRUSH_DN") == 0)   { ks[0] = VK_OEM_4; n = 1; }
+    else if (strcmp(name, "BRUSH_UP") == 0)   { ks[0] = VK_OEM_6; n = 1; }
+    else if (strcmp(name, "TOOL_PEN") == 0)   { ks[0] = 'B'; n = 1; }
+    else if (strcmp(name, "TOOL_ERASER") == 0){ ks[0] = 'E'; n = 1; }
+    else if (strcmp(name, "SAVE") == 0)       { ks[0] = VK_LCONTROL; ks[1] = 'S'; n = 2; }
+    else if (strcmp(name, "SPACE") == 0)      { ks[0] = VK_SPACE; n = 1; }
+    else if (strcmp(name, "VOL_UP") == 0)     { ks[0] = VK_VOLUME_UP; n = 1; }
+    else if (strcmp(name, "VOL_DN") == 0)     { ks[0] = VK_VOLUME_DOWN; n = 1; }
+    else return;
+
+    INPUT ins[4];
+    for (int i = 0; i < n; i++) {
+        memset(&ins[i], 0, sizeof(INPUT));
+        ins[i].type = INPUT_KEYBOARD;
+        ins[i].ki.wVk = (WORD)ks[i];
+        pm->keys[i] = ks[i];
+    }
+    SendInput((UINT)n, ins, sizeof(INPUT));
+    pm->nkeys = n;
+    pm->release_at = now + hold;
+    pm->active = 1;
+}
+
+static void send_output_win(const Config *c, OutState *st,
+                            double mx, double my, int touch, int pressure,
+                            int tx, int ty, int dist, int stylus_btn, int rubber_btn,
+                            int *out_cnt) {
+    (void)dist;
+    int eff_touch = (!c->no_click && touch && (pressure >= c->tip_thresh || c->tip_thresh <= 0)) ? 1 : 0;
+
+    if (c->mode == 2) {
+        int want_r = (c->btn1_act == 1 && stylus_btn) ? 1 : 0;
+        int want_m = (c->btn1_act == 2 && stylus_btn) ? 1 : 0;
+        DWORD flags = 0;
+        LONG dx = 0, dy = 0;
+        if (st->has_prev_rel) {
+            double scale = c->mouse_sens * 4.5;
+            st->rem_x += (mx - st->prev_mx) * scale;
+            st->rem_y += (my - st->prev_my) * scale;
+            int ix = (int)trunc(st->rem_x);
+            int iy = (int)trunc(st->rem_y);
+            st->rem_x -= ix;
+            st->rem_y -= iy;
+            if (ix != 0 || iy != 0) {
+                flags |= MOUSEEVENTF_MOVE;
+                dx = (LONG)ix;
+                dy = (LONG)iy;
+            }
+        }
+        st->prev_mx = mx; st->prev_my = my; st->has_prev_rel = 1;
+        if (eff_touch != st->last_l) { flags |= eff_touch ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; st->last_l = eff_touch; }
+        if (want_r != st->last_r)    { flags |= want_r ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; st->last_r = want_r; }
+        if (want_m != st->last_m)    { flags |= want_m ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; st->last_m = want_m; }
+        if (flags) {
+            INPUT in;
+            memset(&in, 0, sizeof(in));
+            in.type = INPUT_MOUSE;
+            in.mi.dx = dx;
+            in.mi.dy = dy;
+            in.mi.dwFlags = flags;
+            SendInput(1, &in, sizeof(INPUT));
+            (*out_cnt)++;
+        }
+        return;
+    }
+
+    double fx = 0.0, fy = 0.0;
+    mm_to_norm(c, mx, my, &fx, &fy);
+
+#if HAVE_SYNTHETIC_PEN
+    if (c->mode == 1 && g_pen_dev && pInjectSynth) {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw < 1) vw = 1;
+        if (vh < 1) vh = 1;
+        LONG px = (LONG)(vx + fx * (double)(vw - 1) + 0.5);
+        LONG py = (LONG)(vy + fy * (double)(vh - 1) + 0.5);
+
+        int adj_p = 0;
+        if (eff_touch && pressure > 0) {
+            double pn = clampd((double)(pressure - c->tip_thresh) / fmax(1.0, 4095.0 - c->tip_thresh), 0.0, 1.0);
+            adj_p = (int)(pow(pn, c->p_gamma) * 1024.0 + 0.5);
+        }
+
+        POINTER_FLAGS pflags = POINTER_FLAG_INRANGE;
+        if (eff_touch && !st->last_l) pflags |= POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+        else if (!eff_touch && st->last_l) pflags |= POINTER_FLAG_UP;
+        else if (eff_touch) pflags |= POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        else pflags |= POINTER_FLAG_UPDATE;
+
+        PEN_FLAGS pen_flags = PEN_FLAG_NONE;
+        if ((c->btn1_act == 1 || c->btn1_act == 2) && stylus_btn) pen_flags |= PEN_FLAG_BARREL;
+        if (rubber_btn || (c->btn1_act == 3 && stylus_btn)) pen_flags |= PEN_FLAG_ERASER;
+
+        POINTER_TYPE_INFO pti;
+        memset(&pti, 0, sizeof(pti));
+        pti.type = PT_PEN;
+        pti.penInfo.pointerInfo.pointerType = PT_PEN;
+        pti.penInfo.pointerInfo.pointerId = 1;
+        pti.penInfo.pointerInfo.pointerFlags = pflags;
+        pti.penInfo.pointerInfo.ptPixelLocation.x = px;
+        pti.penInfo.pointerInfo.ptPixelLocation.y = py;
+        pti.penInfo.penFlags = pen_flags;
+        pti.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+        pti.penInfo.pressure = (UINT32)(adj_p < 0 ? 0 : (adj_p > 1024 ? 1024 : adj_p));
+        pti.penInfo.tiltX = (INT32)(tx < -90 ? -90 : (tx > 90 ? 90 : tx));
+        pti.penInfo.tiltY = (INT32)(ty < -90 ? -90 : (ty > 90 ? 90 : ty));
+
+        pInjectSynth(g_pen_dev, &pti, 1);
+        st->tool_sent = 1;
+        st->last_ox = (int)px;
+        st->last_oy = (int)py;
+        st->last_l = eff_touch;
+        st->last_p = adj_p;
+        st->last_tx = tx;
+        st->last_ty = ty;
+        (*out_cnt)++;
+        return;
+    }
+#else
+    (void)tx; (void)ty; (void)rubber_btn;
+#endif
+
+    int ox = (int)(fx * OUT_MAX + 0.5);
+    int oy = (int)(fy * OUT_MAX + 0.5);
+    int want_r = (c->btn1_act == 1 && stylus_btn) ? 1 : 0;
+    int want_m = (c->btn1_act == 2 && stylus_btn) ? 1 : 0;
+    DWORD flags = 0;
+    if (ox != st->last_ox || oy != st->last_oy) {
+        flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        st->last_ox = ox;
+        st->last_oy = oy;
+    }
+    if (eff_touch != st->last_l) { flags |= eff_touch ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; st->last_l = eff_touch; }
+    if (want_r != st->last_r)    { flags |= want_r ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; st->last_r = want_r; }
+    if (want_m != st->last_m)    { flags |= want_m ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; st->last_m = want_m; }
+    if (flags) {
+        INPUT in;
+        memset(&in, 0, sizeof(in));
+        in.type = INPUT_MOUSE;
+        in.mi.dx = (LONG)ox;
+        in.mi.dy = (LONG)oy;
+        in.mi.dwFlags = flags;
+        SendInput(1, &in, sizeof(INPUT));
+        (*out_cnt)++;
+    }
+}
+
+static void release_pen_win(const Config *c, OutState *st) {
+#if HAVE_SYNTHETIC_PEN
+    if (c->mode == 1 && g_pen_dev && pInjectSynth && st->tool_sent) {
+        POINTER_TYPE_INFO pti;
+        memset(&pti, 0, sizeof(pti));
+        pti.type = PT_PEN;
+        pti.penInfo.pointerInfo.pointerType = PT_PEN;
+        pti.penInfo.pointerInfo.pointerId = 1;
+        pti.penInfo.pointerInfo.pointerFlags = st->last_l ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE;
+        pti.penInfo.pointerInfo.ptPixelLocation.x = st->last_ox >= 0 ? st->last_ox : 0;
+        pti.penInfo.pointerInfo.ptPixelLocation.y = st->last_oy >= 0 ? st->last_oy : 0;
+        pti.penInfo.penMask = PEN_MASK_PRESSURE;
+        pti.penInfo.pressure = 0;
+        pInjectSynth(g_pen_dev, &pti, 1);
+        st->tool_sent = 0;
+        st->last_l = 0;
+        st->last_p = 0;
+        st->has_prev_rel = 0;
+        return;
+    }
+#else
+    (void)c;
+#endif
+    DWORD flags = 0;
+    if (st->last_l) { flags |= MOUSEEVENTF_LEFTUP; st->last_l = 0; }
+    if (st->last_r) { flags |= MOUSEEVENTF_RIGHTUP; st->last_r = 0; }
+    if (st->last_m) { flags |= MOUSEEVENTF_MIDDLEUP; st->last_m = 0; }
+    st->has_prev_rel = 0;
+    if (flags) {
+        INPUT in;
+        memset(&in, 0, sizeof(in));
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = flags;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+}
+
+typedef struct {
+    Config cfg;
+    OutState st;
+    PendingMacro pm;
+    HANDLE hPipeRead;
+    HANDLE hJob;
+
+    int raw_x, raw_y, prev_rx, prev_ry;
+    int raw_p, raw_dist, raw_tx, raw_ty;
+    int touch_state, stylus_btn1, stylus_btn2;
+    int tool_pen_in, rubber_btn, saw_tool_ev, tool_out_pending;
+
+    double filt_x, filt_y, disp_x, disp_y;
+    double edx, edy;
+    double last_ev_t, last_hw_t, prev_xy_t;
+    double next_out_t, last_out_t;
+    int pen_active;
+    int telem_enabled;
+    int idle_pos_sent;
+
+    double stat_t, pos_t;
+    int raw_cnt, xy_cnt, out_cnt;
+    double sum_dt, sum_dt2, max_dt;
+    int dt_n;
+} WinState;
+
+static void kill_adb_child(WinState *ws) {
+    if (ws->hJob) {
+        CloseHandle(ws->hJob);
+        ws->hJob = NULL;
+    }
+}
+
+static DWORD WINAPI adb_reader_thread(LPVOID param) {
+    WinState *ws = (WinState *)param;
+    uint8_t rbuf[sizeof(struct raw_ev64) * 128];
+    size_t rlen = 0;
+
+    while (InterlockedCompareExchange(&running, 1, 1) == 1) {
+        DWORD n = 0;
+        BOOL ok = ReadFile(ws->hPipeRead, rbuf + rlen, (DWORD)(sizeof(rbuf) - rlen), &n, NULL);
+        if (!ok || n == 0) {
+            if (InterlockedCompareExchange(&running, 1, 1) == 1) {
+                write_line_win("ERR adb_disconnected\n");
+                InterlockedExchange(&running, 0);
+            }
+            break;
+        }
+        rlen += (size_t)n;
+        double t = now_sec();
+        size_t pos = 0;
+
+        EnterCriticalSection(&state_cs);
+        while (pos + sizeof(struct raw_ev64) <= rlen) {
+            struct raw_ev64 ev;
+            memcpy(&ev, rbuf + pos, sizeof(ev));
+            pos += sizeof(ev);
+
+            if (ev.type == EV_ABS) {
+                if (ev.code == ABS_X) ws->raw_x = ev.value;
+                else if (ev.code == ABS_Y) ws->raw_y = ev.value;
+                else if (ev.code == ABS_PRESSURE) ws->raw_p = ev.value;
+                else if (ev.code == ABS_DISTANCE) ws->raw_dist = ev.value;
+                else if (ev.code == ABS_TILT_X) ws->raw_tx = ev.value;
+                else if (ev.code == ABS_TILT_Y) ws->raw_ty = ev.value;
+            } else if (ev.type == EV_KEY) {
+                if (ev.code == BTN_TOUCH) ws->touch_state = ev.value ? 1 : 0;
+                else if (ev.code == BTN_STYLUS) ws->stylus_btn1 = ev.value ? 1 : 0;
+                else if (ev.code == BTN_STYLUS2) ws->stylus_btn2 = ev.value ? 1 : 0;
+                else if (ev.code == BTN_TOOL_PEN || ev.code == BTN_TOOL_BRUSH) {
+                    ws->saw_tool_ev = 1;
+                    ws->tool_pen_in = ev.value ? 1 : 0;
+                    if (!ws->tool_pen_in && !ws->rubber_btn) ws->tool_out_pending = 1;
+                    else if (ws->tool_pen_in) ws->tool_out_pending = 0;
+                } else if (ev.code == BTN_TOOL_RUBBER) {
+                    ws->saw_tool_ev = 1;
+                    ws->rubber_btn = ev.value ? 1 : 0;
+                    if (!ws->rubber_btn && !ws->tool_pen_in) ws->tool_out_pending = 1;
+                    else if (ws->rubber_btn) ws->tool_out_pending = 0;
+                }
+            } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                if (ws->saw_tool_ev && ws->tool_out_pending) {
+                    ws->tool_out_pending = 0;
+                    ws->pen_active = 0;
+                    ws->prev_xy_t = 0.0;
+                    ws->last_hw_t = 0.0;
+                    ws->next_out_t = 0.0;
+                    ws->raw_p = 0;
+                    ws->touch_state = 0;
+                    ws->stylus_btn1 = 0;
+                    ws->stylus_btn2 = 0;
+                    release_pen_win(&ws->cfg, &ws->st);
+                    if (ws->telem_enabled) {
+                        write_line_win("POS %.1f %.1f 0 0 0\n", ws->filt_x, ws->filt_y);
+                        ws->idle_pos_sent = 1;
+                    }
+                    continue;
+                }
+                if (ws->raw_x < 0 || ws->raw_y < 0) continue;
+                ws->raw_cnt++;
+
+                double hw_t = (double)ev.sec + (double)ev.usec * 1e-6;
+                double hw_dt = (ws->last_hw_t > 0.0 && hw_t > ws->last_hw_t) ? (hw_t - ws->last_hw_t) : (t - ws->last_ev_t);
+                ws->last_hw_t = hw_t;
+
+                if (ws->raw_x != ws->prev_rx || ws->raw_y != ws->prev_ry) {
+                    ws->xy_cnt++;
+                    ws->prev_rx = ws->raw_x;
+                    ws->prev_ry = ws->raw_y;
+                    if (ws->pen_active && ws->prev_xy_t > 0.0) {
+                        double dt_ms = (t - ws->prev_xy_t) * 1000.0;
+                        if (dt_ms >= 0.0 && dt_ms < 50.0) {
+                            ws->sum_dt += dt_ms;
+                            ws->sum_dt2 += dt_ms * dt_ms;
+                            if (dt_ms > ws->max_dt) ws->max_dt = dt_ms;
+                            ws->dt_n++;
+                        }
+                    }
+                    ws->prev_xy_t = t;
+                }
+
+                double mx = 0.0, my = 0.0;
+                raw_to_mm(ws->cfg.rot, ws->raw_x, ws->raw_y, &mx, &my);
+                apply_filter(&ws->cfg, mx, my, hw_dt, ws->pen_active,
+                             &ws->filt_x, &ws->filt_y, &ws->disp_x, &ws->disp_y,
+                             &ws->edx, &ws->edy, &ws->st.has_prev_rel);
+
+                ws->last_ev_t = t;
+                ws->pen_active = 1;
+                ws->idle_pos_sent = 0;
+
+                if (ws->cfg.out_hz == 0) {
+                    ws->disp_x = ws->filt_x;
+                    ws->disp_y = ws->filt_y;
+                    int stylus_btn = (ws->stylus_btn1 || ws->stylus_btn2) ? 1 : 0;
+                    send_output_win(&ws->cfg, &ws->st, ws->disp_x, ws->disp_y,
+                                    ws->touch_state, ws->raw_p, ws->raw_tx, ws->raw_ty, ws->raw_dist,
+                                    stylus_btn, ws->rubber_btn, &ws->out_cnt);
+                }
+            }
+        }
+        LeaveCriticalSection(&state_cs);
+
+        if (pos > 0) {
+            memmove(rbuf, rbuf + pos, rlen - pos);
+            rlen -= pos;
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI stdin_reader_thread(LPVOID param) {
+    WinState *ws = (WinState *)param;
+    char line[1024];
+    while (fgets(line, sizeof(line), stdin) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        double t = now_sec();
+        EnterCriticalSection(&state_cs);
+        if (strncmp(line, "CFG ", 4) == 0) {
+            Config nc = ws->cfg;
+            if (sscanf(line + 4,
+                "%d %lf %lf %lf %lf %lf %lf %lf %lf %d %d %lf %lf %d %d %lf %d %lf %d %d",
+                &nc.rot, &nc.area_w, &nc.area_h, &nc.off_x, &nc.off_y,
+                &nc.mon_x0, &nc.mon_y0, &nc.mon_w, &nc.mon_h,
+                &nc.no_click, &nc.filter_type, &nc.filter_p1, &nc.filter_p2,
+                &nc.out_hz, &nc.btn1_act, &nc.p_gamma, &nc.tip_thresh,
+                &nc.mouse_sens, &nc.flip_x, &nc.flip_y) == 20) {
+                clamp_config(&nc);
+                if (nc.out_hz != ws->cfg.out_hz) {
+                    ws->next_out_t = 0.0;
+                    ws->last_out_t = t;
+                }
+                ws->cfg = nc;
+            }
+        } else if (strncmp(line, "MACRO ", 6) == 0) {
+            trigger_macro(&ws->pm, line + 6, t);
+        } else if (strncmp(line, "TELEM ", 6) == 0) {
+            int en = atoi(line + 6) ? 1 : 0;
+            if (en && !ws->telem_enabled) {
+                ws->stat_t = t;
+                ws->pos_t = t;
+                ws->raw_cnt = 0; ws->xy_cnt = 0; ws->out_cnt = 0;
+                ws->sum_dt = 0.0; ws->sum_dt2 = 0.0; ws->max_dt = 0.0; ws->dt_n = 0;
+                ws->idle_pos_sent = 0;
+            }
+            ws->telem_enabled = en;
+        } else if (strcmp(line, "QUIT") == 0) {
+            InterlockedExchange(&running, 0);
+            kill_adb_child(ws);
+            LeaveCriticalSection(&state_cs);
+            return 0;
+        }
+        LeaveCriticalSection(&state_cs);
+    }
+    InterlockedExchange(&running, 0);
+    EnterCriticalSection(&state_cs);
+    kill_adb_child(ws);
+    LeaveCriticalSection(&state_cs);
+    return 0;
+}
+
+static BOOL WINAPI on_ctrl(DWORD ctrl_type) {
+    (void)ctrl_type;
+    InterlockedExchange(&running, 0);
+    return TRUE;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) {
+        return run_self_test();
+    }
+
+    QueryPerformanceFrequency(&qpc_freq);
+    InitializeCriticalSection(&state_cs);
+    InitializeCriticalSection(&out_cs);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    timeBeginPeriod(1);
+
+    WinState ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.cfg = (Config){
+        .mode = 0, .rot = 90, .area_w = 96.0, .area_h = 54.0,
+        .off_x = 30.6, .off_y = 22.0,
+        .mon_x0 = 0.0, .mon_y0 = 0.0, .mon_w = 1.0, .mon_h = 1.0,
+        .no_click = 1, .filter_type = 0, .filter_p1 = 0.15, .filter_p2 = 0.90,
+        .out_hz = 0, .btn1_act = 0, .p_gamma = 1.0, .tip_thresh = 0,
+        .mouse_sens = 1.5, .flip_x = 0, .flip_y = 0
+    };
+    ws.raw_x = -1; ws.raw_y = -1; ws.prev_rx = -1; ws.prev_ry = -1;
+    ws.st.last_ox = -1; ws.st.last_oy = -1; ws.st.last_p = -1;
+    ws.st.last_tx = 999; ws.st.last_ty = 999; ws.st.last_d = -1;
+    ws.telem_enabled = 1;
+    ws.idle_pos_sent = 1;
+
+    char adb_target[128] = "AUTO";
+    char event_dev[128] = "/dev/input/event2";
+
+    if (argc >= 22) {
+        ws.cfg.mode        = atoi(argv[1]);
+        ws.cfg.rot         = atoi(argv[2]);
+        ws.cfg.area_w      = atof(argv[3]);
+        ws.cfg.area_h      = atof(argv[4]);
+        ws.cfg.off_x       = atof(argv[5]);
+        ws.cfg.off_y       = atof(argv[6]);
+        ws.cfg.mon_x0      = atof(argv[7]);
+        ws.cfg.mon_y0      = atof(argv[8]);
+        ws.cfg.mon_w       = atof(argv[9]);
+        ws.cfg.mon_h       = atof(argv[10]);
+        ws.cfg.no_click    = atoi(argv[11]);
+        ws.cfg.filter_type = atoi(argv[12]);
+        ws.cfg.filter_p1   = atof(argv[13]);
+        ws.cfg.filter_p2   = atof(argv[14]);
+        ws.cfg.out_hz      = atoi(argv[15]);
+        ws.cfg.btn1_act    = atoi(argv[16]);
+        ws.cfg.p_gamma     = atof(argv[17]);
+        ws.cfg.tip_thresh  = atoi(argv[18]);
+        ws.cfg.mouse_sens  = atof(argv[19]);
+        ws.cfg.flip_x      = atoi(argv[20]);
+        ws.cfg.flip_y      = atoi(argv[21]);
+        clamp_config(&ws.cfg);
+    }
+    if (argc >= 23 && argv[22][0] != '\0') {
+        snprintf(adb_target, sizeof(adb_target), "%s", argv[22]);
+    }
+    if (argc >= 24 && argv[23][0] != '\0') {
+        snprintf(event_dev, sizeof(event_dev), "%s", argv[23]);
+    }
+
+    init_win_apis(ws.cfg.mode);
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hPipeWrite = NULL;
+    if (!CreatePipe(&ws.hPipeRead, &hPipeWrite, &sa, 65536)) {
+        write_line_win("ERR pipe_failed\n");
+        timeEndPeriod(1);
+        return 4;
+    }
+    SetHandleInformation(ws.hPipeRead, HANDLE_FLAG_INHERIT, 0);
+
+    ws.hJob = CreateJobObjectA(NULL, NULL);
+    if (ws.hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(ws.hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
+    char cmdline[512];
+    if (strcmp(adb_target, "AUTO") != 0) {
+        snprintf(cmdline, sizeof(cmdline), "adb -s \"%s\" exec-out cat \"%s\"", adb_target, event_dev);
+    } else {
+        snprintf(cmdline, sizeof(cmdline), "adb exec-out cat \"%s\"", event_dev);
+    }
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hPipeWrite;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput = INVALID_HANDLE_VALUE;
+
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(hPipeWrite);
+        CloseHandle(ws.hPipeRead);
+        kill_adb_child(&ws);
+        write_line_win("ERR adb_spawn_failed\n");
+        timeEndPeriod(1);
+        return 4;
+    }
+    CloseHandle(hPipeWrite);
+    if (ws.hJob) AssignProcessToJobObject(ws.hJob, pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    ws.stat_t = now_sec();
+    ws.pos_t = ws.stat_t;
+    write_line_win("READY\n");
+
+    HANDLE hAdbThread = CreateThread(NULL, 0, adb_reader_thread, &ws, 0, NULL);
+    if (hAdbThread) SetThreadPriority(hAdbThread, THREAD_PRIORITY_HIGHEST);
+    HANDLE hStdinThread = CreateThread(NULL, 0, stdin_reader_thread, &ws, 0, NULL);
+
+    while (InterlockedCompareExchange(&running, 1, 1) == 1) {
+        double t = now_sec();
+        DWORD sleep_ms = 20;
+
+        EnterCriticalSection(&state_cs);
+        if (ws.pm.active && t >= ws.pm.release_at) {
+            release_macro(&ws.pm);
+        }
+        if (ws.pen_active && (t - ws.last_ev_t) > 0.15) {
+            ws.pen_active = 0;
+            ws.prev_xy_t = 0.0;
+            ws.last_hw_t = 0.0;
+            ws.next_out_t = 0.0;
+            ws.raw_p = 0;
+            ws.touch_state = 0;
+            ws.stylus_btn1 = 0;
+            ws.stylus_btn2 = 0;
+            ws.tool_pen_in = 0;
+            ws.rubber_btn = 0;
+            release_pen_win(&ws.cfg, &ws.st);
+            if (ws.telem_enabled) {
+                write_line_win("POS %.1f %.1f 0 0 0\n", ws.filt_x, ws.filt_y);
+                ws.idle_pos_sent = 1;
+            }
+        }
+        if (ws.cfg.out_hz > 0 && ws.pen_active) {
+            double period = 1.0 / (double)ws.cfg.out_hz;
+            if (ws.next_out_t <= 0.0) {
+                ws.next_out_t = t + period;
+                ws.last_out_t = t;
+            }
+            if (t >= ws.next_out_t) {
+                double dt_out = clampd(t - ws.last_out_t, 0.0005, 0.05);
+                ws.next_out_t += period;
+                if (t - ws.next_out_t > 2.0 * period) ws.next_out_t = t + period;
+                ws.last_out_t = t;
+
+                double dx = ws.filt_x - ws.disp_x;
+                double dy = ws.filt_y - ws.disp_y;
+                if (hypot(dx, dy) < 0.02) {
+                    ws.disp_x = ws.filt_x; ws.disp_y = ws.filt_y;
+                } else {
+                    double a = 1.0 - exp(-dt_out / 0.003);
+                    ws.disp_x += dx * a;
+                    ws.disp_y += dy * a;
+                }
+                int stylus_btn = (ws.stylus_btn1 || ws.stylus_btn2) ? 1 : 0;
+                send_output_win(&ws.cfg, &ws.st, ws.disp_x, ws.disp_y,
+                                ws.touch_state, ws.raw_p, ws.raw_tx, ws.raw_ty, ws.raw_dist,
+                                stylus_btn, ws.rubber_btn, &ws.out_cnt);
+            }
+            sleep_ms = 1;
+        } else if (ws.pm.active) {
+            sleep_ms = 5;
+        }
+
+        if (ws.telem_enabled) {
+            if (ws.pen_active) {
+                if (t - ws.pos_t >= 0.05) {
+                    write_line_win("POS %.1f %.1f %d %d %d\n", ws.filt_x, ws.filt_y, ws.pen_active, ws.raw_p, ws.raw_dist);
+                    ws.pos_t = t;
+                }
+            } else if (!ws.idle_pos_sent) {
+                write_line_win("POS %.1f %.1f 0 0 0\n", ws.filt_x, ws.filt_y);
+                ws.idle_pos_sent = 1;
+                ws.pos_t = t;
+            }
+
+            if (t - ws.stat_t >= 0.25) {
+                double dt_w = t - ws.stat_t;
+                int rhz = (int)(ws.raw_cnt / dt_w + 0.5);
+                int xyhz = (int)(ws.xy_cnt / dt_w + 0.5);
+                int ohz = (int)(ws.out_cnt / dt_w + 0.5);
+                double avg_ms = 0.0, jit_ms = 0.0;
+                if (ws.dt_n > 0) {
+                    avg_ms = ws.sum_dt / ws.dt_n;
+                    double var = (ws.sum_dt2 / ws.dt_n) - (avg_ms * avg_ms);
+                    jit_ms = var > 0.0 ? sqrt(var) : 0.0;
+                }
+                write_line_win("STAT %d %d %d %.2f %.2f %.2f\n", rhz, xyhz, ohz, avg_ms, jit_ms, ws.max_dt);
+                ws.raw_cnt = 0; ws.xy_cnt = 0; ws.out_cnt = 0;
+                ws.sum_dt = 0.0; ws.sum_dt2 = 0.0; ws.max_dt = 0.0; ws.dt_n = 0;
+                ws.stat_t = t;
+            }
+        }
+        LeaveCriticalSection(&state_cs);
+        Sleep(sleep_ms);
+    }
+
+    EnterCriticalSection(&state_cs);
+    kill_adb_child(&ws);
+    release_macro(&ws.pm);
+    release_pen_win(&ws.cfg, &ws.st);
+    LeaveCriticalSection(&state_cs);
+
+    if (ws.hPipeRead) {
+        CancelIoEx(ws.hPipeRead, NULL);
+        CloseHandle(ws.hPipeRead);
+    }
+    if (hAdbThread) {
+        WaitForSingleObject(hAdbThread, 2000);
+        CloseHandle(hAdbThread);
+    }
+    if (hStdinThread) {
+        WaitForSingleObject(hStdinThread, 100);
+        CloseHandle(hStdinThread);
+    }
+#if HAVE_SYNTHETIC_PEN
+    if (g_pen_dev && pDestroySynth) {
+        pDestroySynth(g_pen_dev);
+        g_pen_dev = NULL;
+    }
+#endif
+    DeleteCriticalSection(&state_cs);
+    DeleteCriticalSection(&out_cs);
+    timeEndPeriod(1);
+    return 0;
+}
+
+#else /* Linux uinput backend */
+
+static volatile sig_atomic_t running = 1;
+static void on_sig(int s) { (void)s; running = 0; }
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 static void write_line_nb(int blocking, const char *fmt, ...) {
@@ -115,34 +1076,6 @@ static int batch_flush(int fd, EventBatch *b) {
     }
     b->n = 0;
     return 0;
-}
-
-typedef struct {
-    int mode;          /* 0=osu Absolute, 1=Artist Pen, 2=Relative Mouse */
-    int rot;
-    double area_w, area_h;
-    double off_x, off_y;
-    double mon_x0, mon_y0, mon_w, mon_h;
-    int no_click;
-    int filter_type;   /* 0=Raw, 1=RadialFollow, 2=OneEuro, 3=AntiChatter */
-    double filter_p1;  /* Radial r_in / 1-Euro min_cutoff / Chatter */
-    double filter_p2;  /* Radial r_out / 1-Euro beta */
-    int out_hz;
-    int btn1_act;      /* 0=Off, 1=Right, 2=Middle, 3=Eraser */
-    double p_gamma;
-    int tip_thresh;
-    double mouse_sens;
-    int flip_x, flip_y;
-} Config;
-
-static void clamp_config(Config *c) {
-    if (c->area_w < 10.0) c->area_w = 10.0;
-    if (c->area_h < 10.0) c->area_h = 10.0;
-    if (c->mon_w < 0.001) c->mon_w = 0.001;
-    if (c->mon_h < 0.001) c->mon_h = 0.001;
-    if (c->p_gamma < 0.2) c->p_gamma = 0.2;
-    if (c->out_hz < 0) c->out_hz = 0;
-    if (c->out_hz > 1000) c->out_hz = 1000;
 }
 
 static int setup_pointer_uinput(int ufd, int mode) {
@@ -246,13 +1179,6 @@ static int setup_macro_keyboard(void) {
     return kfd;
 }
 
-typedef struct {
-    int active;
-    int keys[4];
-    int nkeys;
-    double release_at;
-} PendingMacro;
-
 static void release_macro(int kfd, PendingMacro *pm) {
     if (!pm->active || kfd < 0) {
         pm->active = 0;
@@ -304,16 +1230,6 @@ static void trigger_macro(int kfd, PendingMacro *pm, const char *name, double no
     }
 }
 
-typedef struct {
-    int last_ox, last_oy;
-    int last_l, last_r, last_m;
-    int tool_sent;
-    int last_p, last_tx, last_ty, last_d;
-    int has_prev_rel;
-    double prev_mx, prev_my;
-    double rem_x, rem_y;
-} OutState;
-
 static void send_output(int ufd, const Config *c, OutState *st,
                         double mx, double my, int touch, int pressure,
                         int tx, int ty, int dist, int stylus_btn, int rubber_btn,
@@ -354,16 +1270,10 @@ static void send_output(int ufd, const Config *c, OutState *st,
         return;
     }
 
-    double nx = clampd((mx - c->off_x) / c->area_w, 0.0, 1.0);
-    double ny = clampd((my - c->off_y) / c->area_h, 0.0, 1.0);
-    if (c->flip_x) nx = 1.0 - nx;
-    if (c->flip_y) ny = 1.0 - ny;
-
-    double pad = 0.0003;
-    double fx = c->mon_x0 + (pad + nx * (1.0 - 2.0 * pad)) * c->mon_w;
-    double fy = c->mon_y0 + (pad + ny * (1.0 - 2.0 * pad)) * c->mon_h;
-    int ox = (int)(clampd(fx, 0.0, 1.0) * OUT_MAX + 0.5);
-    int oy = (int)(clampd(fy, 0.0, 1.0) * OUT_MAX + 0.5);
+    double fx = 0.0, fy = 0.0;
+    mm_to_norm(c, mx, my, &fx, &fy);
+    int ox = (int)(fx * OUT_MAX + 0.5);
+    int oy = (int)(fy * OUT_MAX + 0.5);
 
     if (c->mode == 1) {
         int want_tool = (rubber_btn || (c->btn1_act == 3 && stylus_btn)) ? 2 : 1;
@@ -439,6 +1349,10 @@ static void release_pen(int ufd, const Config *c, OutState *st) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) {
+        return run_self_test();
+    }
+
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -717,63 +1631,11 @@ int main(int argc, char **argv) {
                                 prev_xy_t = t;
                             }
 
-                            double mx, my;
-                            if (cfg.rot == 90) {
-                                mx = (RAW_MAX_Y - raw_y) / UNITS_PER_MM;
-                                my = raw_x / UNITS_PER_MM;
-                            } else if (cfg.rot == 270) {
-                                mx = raw_y / UNITS_PER_MM;
-                                my = (RAW_MAX_X - raw_x) / UNITS_PER_MM;
-                            } else if (cfg.rot == 180) {
-                                mx = (RAW_MAX_X - raw_x) / UNITS_PER_MM;
-                                my = (RAW_MAX_Y - raw_y) / UNITS_PER_MM;
-                            } else {
-                                mx = raw_x / UNITS_PER_MM;
-                                my = raw_y / UNITS_PER_MM;
-                            }
-
-                            if (!pen_active || hw_dt > 0.12) {
-                                filt_x = mx; filt_y = my;
-                                disp_x = mx; disp_y = my;
-                                edx = 0.0; edy = 0.0;
-                                st.has_prev_rel = 0;
-                            } else if (cfg.filter_type == 0) {
-                                /* Raw 0ms */
-                                filt_x = mx; filt_y = my;
-                            } else if (cfg.filter_type == 1) {
-                                /* Radial Follow */
-                                double r_in = fmax(0.0, cfg.filter_p1);
-                                double r_out = fmax(r_in + 0.02, cfg.filter_p2);
-                                double d = hypot(mx - filt_x, my - filt_y);
-                                if (d > r_in) {
-                                    double u = clampd((d - r_in) / (r_out - r_in), 0.0, 1.0);
-                                    double s = u * u * (3.0 - 2.0 * u);
-                                    filt_x += s * (mx - filt_x);
-                                    filt_y += s * (my - filt_y);
-                                }
-                            } else if (cfg.filter_type == 2) {
-                                /* 1-Euro Filter */
-                                double dts = clampd(hw_dt, 0.0005, 0.05);
-                                double ad = alpha_1euro(dts, 1.0);
-                                edx += ad * (((mx - filt_x) / dts) - edx);
-                                edy += ad * (((my - filt_y) / dts) - edy);
-                                double speed = hypot(edx, edy);
-                                double cutoff = fmax(0.5, cfg.filter_p1) + fmax(0.0, cfg.filter_p2) * speed;
-                                double a = alpha_1euro(dts, cutoff);
-                                filt_x += a * (mx - filt_x);
-                                filt_y += a * (my - filt_y);
-                            } else {
-                                /* Anti-Chatter */
-                                double d = hypot(mx - filt_x, my - filt_y);
-                                double th = fmax(0.0, cfg.filter_p1) * 1.2;
-                                if (th <= 0.001) {
-                                    filt_x = mx; filt_y = my;
-                                } else {
-                                    double a = (d > th * 3.0) ? 1.0 : clampd(d / (d + th), 0.15, 1.0);
-                                    filt_x += a * (mx - filt_x);
-                                    filt_y += a * (my - filt_y);
-                                }
-                            }
+                            double mx = 0.0, my = 0.0;
+                            raw_to_mm(cfg.rot, raw_x, raw_y, &mx, &my);
+                            apply_filter(&cfg, mx, my, hw_dt, pen_active,
+                                         &filt_x, &filt_y, &disp_x, &disp_y,
+                                         &edx, &edy, &st.has_prev_rel);
 
                             last_ev_t = t;
                             pen_active = 1;
@@ -878,11 +1740,23 @@ int main(int argc, char **argv) {
 
     release_macro(kfd, &pm);
     release_pen(ufd, &cfg, &st);
-    kill(pid, SIGTERM);
-    waitpid(pid, NULL, 0);
     close(afd);
+    kill(pid, SIGTERM);
+    for (int w = 0; w < 20; w++) {
+        if (waitpid(pid, NULL, WNOHANG) != 0) {
+            pid = -1;
+            break;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
+        nanosleep(&ts, NULL);
+    }
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
     if (kfd >= 0) { ioctl(kfd, UI_DEV_DESTROY); close(kfd); }
     ioctl(ufd, UI_DEV_DESTROY);
     close(ufd);
     return 0;
 }
+#endif

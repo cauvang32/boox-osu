@@ -7,10 +7,16 @@ import queue
 import socketserver
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import zlib
 
-CONFIG_FILE = os.path.expanduser("~/.config/boox-tablet/studio_v4.json")
+if sys.platform == "win32":
+    CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "boox-tablet")
+else:
+    CONFIG_DIR = os.path.expanduser("~/.config/boox-tablet")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "studio_v4.json")
 BOOX_LONG_MM = 209.66
 BOOX_SHORT_MM = 157.25
 BOOX_LONG_PX = 1872
@@ -39,6 +45,12 @@ def _adb_cmd(adb_target, *args):
     if adb_target and adb_target != "AUTO":
         return ["adb", "-s", adb_target] + list(args)
     return ["adb"] + list(args)
+
+
+def _popen_kwargs():
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
 
 
 def read_active_state():
@@ -83,7 +95,9 @@ def notify_state_changed(state_dict=None):
                 pass
 
 
-def generate_boox_png(cfg, out_path="/tmp/boox_area.png"):
+def generate_boox_png(cfg, out_path=None):
+    if out_path is None:
+        out_path = os.path.join(tempfile.gettempdir(), "boox_area.png")
     rot = int(cfg.get("rot", 90))
     portrait = rot in (90, 270)
     W, H = (BOOX_SHORT_PX, BOOX_LONG_PX) if portrait else (BOOX_LONG_PX, BOOX_SHORT_PX)
@@ -151,14 +165,15 @@ def generate_boox_png(cfg, out_path="/tmp/boox_area.png"):
 
 def push_png_to_boox(cfg, adb_target="AUTO"):
     tmp_path, w, h = generate_boox_png(cfg)
-    subprocess.run(_adb_cmd(adb_target, "shell", "mkdir", "-p", "/sdcard/Pictures/BooxArea", "/sdcard/noteTemplate"), check=True)
-    subprocess.run(_adb_cmd(adb_target, "push", tmp_path, "/sdcard/Pictures/BooxArea/boox_area.png"), check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(_adb_cmd(adb_target, "push", tmp_path, "/sdcard/noteTemplate/boox_area.png"), check=False, stdout=subprocess.DEVNULL)
+    kw = _popen_kwargs()
+    subprocess.run(_adb_cmd(adb_target, "shell", "mkdir", "-p", "/sdcard/Pictures/BooxArea", "/sdcard/noteTemplate"), check=True, **kw)
+    subprocess.run(_adb_cmd(adb_target, "push", tmp_path, "/sdcard/Pictures/BooxArea/boox_area.png"), check=True, stdout=subprocess.DEVNULL, **kw)
+    subprocess.run(_adb_cmd(adb_target, "push", tmp_path, "/sdcard/noteTemplate/boox_area.png"), check=False, stdout=subprocess.DEVNULL, **kw)
     subprocess.run(_adb_cmd(
         adb_target, "shell", "am", "broadcast",
         "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
         "-d", "file:///sdcard/Pictures/BooxArea/boox_area.png"
-    ), check=False, stdout=subprocess.DEVNULL)
+    ), check=False, stdout=subprocess.DEVNULL, **kw)
     return w, h
 
 
@@ -442,9 +457,10 @@ def ensure_server():
 
 def open_live_overlay_on_boox(adb_target="AUTO"):
     ensure_server()
-    subprocess.run(_adb_cmd(adb_target, "reverse", f"tcp:{OVERLAY_PORT}", f"tcp:{OVERLAY_PORT}"), check=True)
+    kw = _popen_kwargs()
+    subprocess.run(_adb_cmd(adb_target, "reverse", f"tcp:{OVERLAY_PORT}", f"tcp:{OVERLAY_PORT}"), check=True, **kw)
     subprocess.run(_adb_cmd(
         adb_target, "shell", "am", "start",
         "-a", "android.intent.action.VIEW",
         "-d", f"http://127.0.0.1:{OVERLAY_PORT}"
-    ), check=False, stdout=subprocess.DEVNULL)
+    ), check=False, stdout=subprocess.DEVNULL, **kw)
